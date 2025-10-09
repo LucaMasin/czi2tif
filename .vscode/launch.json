@@ -44,6 +44,15 @@
             ]
         },
         {
+            "name": "Lif file windows",
+            "type": "debugpy",
+            "request": "launch",
+            "module": "czi2tif",
+            "args": [
+                "L:\\SET-LM-B005\\LMShare-001\\Personal back-ups - PhDs\\Anyi\\PICTURES\\Leica images\\20251009 gfi1ab insulin IVT234\\20251009 gfi1ab insulin IVT234.lif",
+            ]
+        },
+        {
             "name": "Epi mosaic",
             "type": "debugpy",
             "request": "launch",
@@ -62,6 +71,16 @@
                 "-m",
                 "Veh",
                 "--verbose"
+            ]
+        },
+        
+        {
+            "name": "Test",
+            "type": "debugpy",
+            "request": "launch",
+            "module": "czi2tif",
+            "args": [
+                "C:\\Users\\u0127043\\Downloads\\Gfi1ab_dendrites_genf1_batch_4_21dpi_f2_LE_rgc-01.czi"
             ]
         },
     ]

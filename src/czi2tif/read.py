@@ -276,6 +276,7 @@ def process_lif(lif_path: Path, export_params: ExportParams) -> None:
         output_path = (
             export_params.output_dir / f"{Path(lif_path).stem}_{image.name}.tif"
         )
+        output_path.parent.mkdir(parents=True, exist_ok=True)
         logger.info(f"Exporting to: {output_path}")
 
         imwrite(
