@@ -268,7 +268,14 @@ def process_lif(lif_path: Path, export_params: ExportParams) -> None:
             logger.info(f"Extracted resolution: {resolution}")
 
         # Get image data
-        img_data = np.array(image.get_frame())
+        channels: int = image.channels
+        if channels == 1:
+            img_data = np.array(image.get_frame())
+        else:
+            channels_data = []
+            for ch in range(channels):
+                channels_data.append(image.get_frame(c=ch))
+            img_data = np.array(channels_data)
         logger.info(f"Image data shape: {img_data.shape}")
 
         # Export to TIF
