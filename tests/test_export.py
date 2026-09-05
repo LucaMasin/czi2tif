@@ -1,64 +1,432 @@
-"""Tests for czi2tif.export module."""
-import pytest
-from pathlib import Path
+"""Tests for the single TIFF export boundary (czi2tif.export)."""
 
-from czi2tif.export import ExportParams
+import numpy as np
+import pytest
+from tifffile import TiffFile
+
+from czi2tif.export import (
+    Calibration,
+    ExportParams,
+    convert_dtype,
+    normalize_axes,
+    resolve_within_root,
+    sanitize_filename_component,
+    write_tiff,
+)
+
+
+def _read_back(path):
+    with TiffFile(path) as tf:
+        return tf.asarray(), tf.series[0].axes, tf.imagej_metadata, tf.pages[0]
 
 
 class TestExportParams:
-    """Tests for the ExportParams dataclass."""
+    def test_valid_params(self, tmp_path):
+        params = ExportParams(output_dir=tmp_path, bit_depth=16)
+        assert params.output_dir == tmp_path
+        assert params.bit_depth == 16
+        assert params.overwrite is False
 
-    def test_export_params_creation(self):
-        """Test ExportParams creation with valid parameters."""
-        output_dir = Path("/tmp/test")
-        bit_depth = 16
-        
-        params = ExportParams(output_dir=output_dir, bit_depth=bit_depth)
-        
-        assert params.output_dir == output_dir
-        assert params.bit_depth == bit_depth
+    def test_output_dir_coerced_to_path(self, tmp_path):
+        params = ExportParams(output_dir=str(tmp_path), bit_depth=8)
+        assert params.output_dir == tmp_path
 
-    def test_export_params_path_conversion(self):
-        """Test ExportParams with string path conversion."""
-        output_dir = "/tmp/test"
-        bit_depth = 32
-        
-        params = ExportParams(output_dir=Path(output_dir), bit_depth=bit_depth)
-        
-        assert params.output_dir == Path(output_dir)
-        assert params.bit_depth == bit_depth
+    @pytest.mark.parametrize("bit_depth", [8, 16, 32])
+    def test_supported_bit_depths(self, tmp_path, bit_depth):
+        assert ExportParams(output_dir=tmp_path, bit_depth=bit_depth).bit_depth == bit_depth
 
-    def test_export_params_different_bit_depths(self):
-        """Test ExportParams with different bit depths."""
-        output_dir = Path("/tmp/test")
-        
-        for bit_depth in [8, 16, 32]:
-            params = ExportParams(output_dir=output_dir, bit_depth=bit_depth)
-            assert params.bit_depth == bit_depth
+    @pytest.mark.parametrize("bit_depth", [0, 7, 24, 64, -16, "16", None])
+    def test_invalid_bit_depth_rejected(self, tmp_path, bit_depth):
+        with pytest.raises(ValueError, match="bit depth"):
+            ExportParams(output_dir=tmp_path, bit_depth=bit_depth)
 
-    def test_export_params_equality(self):
-        """Test ExportParams equality comparison."""
-        output_dir = Path("/tmp/test")
-        bit_depth = 16
-        
-        params1 = ExportParams(output_dir=output_dir, bit_depth=bit_depth)
-        params2 = ExportParams(output_dir=output_dir, bit_depth=bit_depth)
-        params3 = ExportParams(output_dir=output_dir, bit_depth=32)
-        
-        assert params1 == params2
-        assert params1 != params3
 
-    def test_export_params_immutability(self):
-        """Test that ExportParams is immutable (frozen dataclass)."""
-        output_dir = Path("/tmp/test")
-        bit_depth = 16
-        
-        params = ExportParams(output_dir=output_dir, bit_depth=bit_depth)
-        
-        # This should work - we can access the attributes
-        assert params.output_dir == output_dir
-        assert params.bit_depth == bit_depth
-        
-        # Test that we can modify the attributes (dataclass is not frozen by default)
-        params.bit_depth = 32
-        assert params.bit_depth == 32
+class TestNormalizeAxes:
+    def test_yx_passthrough(self):
+        arr = np.zeros((4, 5), dtype=np.uint16)
+        out, axes = normalize_axes(arr, "YX")
+        assert axes == "YX"
+        assert out.shape == (4, 5)
+
+    def test_tzcyx_reordered(self):
+        # Unequal lengths so transposes cannot pass accidentally.
+        arr = np.zeros((2, 5, 3, 7, 4), dtype=np.uint16)  # C, X, Z, Y, T
+        out, axes = normalize_axes(arr, "CXZYT")
+        assert axes == "TZCYX"
+        assert out.shape == (4, 3, 2, 7, 5)
+
+    def test_missing_tzc_expanded_to_hyperstack(self):
+        arr = np.zeros((3, 7, 5), dtype=np.uint16)  # Z, Y, X
+        out, axes = normalize_axes(arr, "ZYX")
+        assert axes == "TZCYX"
+        assert out.shape == (1, 3, 1, 7, 5)
+
+    def test_singleton_scene_dropped(self):
+        arr = np.zeros((1, 2, 3), dtype=np.uint16)
+        out, axes = normalize_axes(arr, "SYX")
+        assert axes == "YX"
+        assert out.shape == (2, 3)
+
+    def test_no_channel_guessing_from_trailing_dims(self):
+        # A trailing dimension of length 3 or 4 without an explicit C label
+        # must never be interpreted as channels.
+        arr = np.zeros((6, 3), dtype=np.uint8)
+        out, axes = normalize_axes(arr, "YX")
+        assert axes == "YX"
+        assert out.shape == (6, 3)
+        arr = np.zeros((6, 4), dtype=np.uint8)
+        out, axes = normalize_axes(arr, "YX")
+        assert axes == "YX"
+        assert out.shape == (6, 4)
+        # A leading T with trailing lengths 6/3 keeps its meaning exactly.
+        arr = np.arange(2 * 6 * 3, dtype=np.uint8).reshape(2, 6, 3)
+        out, axes = normalize_axes(arr, "TYX")
+        assert axes == "TZCYX"
+        assert out.shape == (2, 1, 1, 6, 3)
+        assert np.array_equal(out[:, 0, 0], arr)
+
+    def test_singleton_spatial_axes_survive(self):
+        arr = np.zeros((1, 9), dtype=np.uint8)
+        out, axes = normalize_axes(arr, "YX")
+        assert axes == "YX"
+        assert out.shape == (1, 9)
+        arr = np.zeros((9, 1), dtype=np.uint8)
+        out, axes = normalize_axes(arr, "YX")
+        assert out.shape == (9, 1)
+
+    def test_rgb_samples_rejected(self):
+        with pytest.raises(ValueError, match="Unsupported dimension 'A'"):
+            normalize_axes(np.zeros((3, 4, 5), dtype=np.uint8), "AYX")
+
+    def test_view_rotation_rejected(self):
+        with pytest.raises(ValueError, match="Unsupported dimension 'V'"):
+            normalize_axes(np.zeros((2, 4, 5), dtype=np.uint8), "VYX")
+
+    def test_mosaic_tile_rejected_when_not_singleton(self):
+        with pytest.raises(ValueError, match="Unsupported dimension 'M'"):
+            normalize_axes(np.zeros((2, 4, 5), dtype=np.uint8), "MYX")
+
+    def test_missing_spatial_axes_rejected(self):
+        with pytest.raises(ValueError, match="both Y and X"):
+            normalize_axes(np.zeros((2, 3), dtype=np.uint8), "TC")
+
+    def test_axes_shape_mismatch_rejected(self):
+        with pytest.raises(ValueError, match="do not match"):
+            normalize_axes(np.zeros((2, 3), dtype=np.uint8), "ZYX")
+
+    def test_duplicate_labels_rejected(self):
+        with pytest.raises(ValueError, match="Duplicate"):
+            normalize_axes(np.zeros((2, 2), dtype=np.uint8), "YY")
+
+
+class TestConvertDtype:
+    def test_identity(self):
+        arr = np.arange(10, dtype=np.uint16)
+        out = convert_dtype(arr, 16)
+        assert out.dtype == np.uint16
+        assert np.array_equal(out, arr)
+
+    def test_bit_depth_selects_dtype(self):
+        arr = np.arange(10, dtype=np.uint16)
+        assert convert_dtype(arr, 8).dtype == np.uint8
+        assert convert_dtype(np.arange(10, dtype=np.uint8), 16).dtype == np.uint16
+        assert convert_dtype(arr, 32).dtype == np.float32
+
+    def test_values_preserved_on_widening(self):
+        arr = (np.arange(100, dtype=np.uint8) * 2).astype(np.uint8)
+        out = convert_dtype(arr, 16)
+        assert out.dtype == np.uint16
+        assert np.array_equal(out, arr)
+
+    def test_narrowing_out_of_range_rejected(self):
+        arr = np.array([0, 255, 256], dtype=np.uint16)
+        with pytest.raises(ValueError, match="out-of-range"):
+            convert_dtype(arr, 8)
+
+    def test_negative_to_uint_rejected(self):
+        with pytest.raises(ValueError, match="out-of-range"):
+            convert_dtype(np.array([-1, 5], dtype=np.int16), 16)
+
+    def test_float_to_uint_rejected(self):
+        with pytest.raises(ValueError, match="lossy"):
+            convert_dtype(np.array([1.0, 2.0], dtype=np.float32), 16)
+
+    def test_float_to_float32_allowed(self):
+        out = convert_dtype(np.array([1.5, 2.5], dtype=np.float64), 32)
+        assert out.dtype == np.float32
+        assert np.allclose(out, [1.5, 2.5])
+
+    def test_lossy_conversion_to_float32_rejected(self):
+        with pytest.raises(ValueError, match="lossy"):
+            convert_dtype(np.array([2**53 + 1], dtype=np.uint64), 32)
+
+    def test_nan_conversion_to_float32_is_allowed(self):
+        out = convert_dtype(np.array([np.nan], dtype=np.float64), 32)
+        assert np.isnan(out[0])
+
+    def test_complex_rejected(self):
+        with pytest.raises(ValueError, match="only real numeric"):
+            convert_dtype(np.zeros(4, dtype=np.complex64), 32)
+
+    def test_invalid_bit_depth_rejected(self):
+        with pytest.raises(ValueError, match="bit depth"):
+            convert_dtype(np.zeros(4, dtype=np.uint8), 24)
+
+
+class TestWriteTiff:
+    def test_round_trip_values_dtype_axes(self, tmp_path):
+        params = ExportParams(output_dir=tmp_path, bit_depth=16)
+        arr = np.arange(2 * 3 * 2 * 4 * 5, dtype=np.uint16).reshape(2, 3, 2, 4, 5)
+        out = write_tiff(
+            tmp_path / "stack.tif",
+            arr,
+            "TZCYX",
+            Calibration(pixel_size_x_um=0.25, pixel_size_y_um=0.5, z_step_um=2.0),
+            params,
+        )
+        data, axes, ij, page = _read_back(out)
+        assert axes == "TZCYX"
+        assert data.dtype == np.uint16
+        assert np.array_equal(data, arr)
+        assert ij["channels"] == 2
+        assert ij["slices"] == 3
+        assert ij["frames"] == 2
+
+    def test_distinct_anisotropic_calibration(self, tmp_path):
+        params = ExportParams(output_dir=tmp_path, bit_depth=16)
+        arr = np.zeros((2, 3, 4), dtype=np.uint16)
+        out = write_tiff(
+            tmp_path / "cal.tif",
+            arr,
+            "ZYX",
+            Calibration(pixel_size_x_um=0.25, pixel_size_y_um=0.5, z_step_um=2.0),
+            params,
+        )
+        _, _, ij, page = _read_back(out)
+        # TIFF resolution is pixels per micrometer (reciprocal of pixel size).
+        assert page.tags["XResolution"].value == (4, 1)
+        assert page.tags["YResolution"].value == (2, 1)
+        assert ij["unit"] == "micron"
+        # ImageJ spacing is the physical Z step in micrometers (scalar).
+        assert ij["spacing"] == 2.0
+
+    def test_2d_image_has_no_z_spacing(self, tmp_path):
+        params = ExportParams(output_dir=tmp_path, bit_depth=8)
+        out = write_tiff(
+            tmp_path / "flat.tif",
+            np.arange(12, dtype=np.uint8).reshape(3, 4),
+            "YX",
+            Calibration(pixel_size_x_um=0.5, pixel_size_y_um=0.5, z_step_um=9.0),
+            params,
+        )
+        _, axes, ij, _ = _read_back(out)
+        assert axes == "YX"
+        assert "spacing" not in ij
+
+    def test_unknown_calibration_omitted_not_fabricated(self, tmp_path):
+        params = ExportParams(output_dir=tmp_path, bit_depth=16)
+        out = write_tiff(
+            tmp_path / "nocal.tif",
+            np.zeros((2, 3, 4), dtype=np.uint16),
+            "ZYX",
+            Calibration(),
+            params,
+        )
+        _, _, ij, page = _read_back(out)
+        assert "spacing" not in ij
+        assert "unit" not in ij
+        # No measured calibration: tifffile defaults (1 px/unit, unit NONE).
+        assert page.tags["XResolution"].value == (1, 1)
+        assert page.tags["YResolution"].value == (1, 1)
+        assert int(page.tags["ResolutionUnit"].value) == 1
+
+    def test_partial_xy_calibration_omitted(self, tmp_path):
+        params = ExportParams(output_dir=tmp_path, bit_depth=16)
+        out = write_tiff(
+            tmp_path / "partial.tif",
+            np.zeros((3, 4), dtype=np.uint16),
+            "YX",
+            Calibration(pixel_size_x_um=0.5),
+            params,
+        )
+        _, _, _, page = _read_back(out)
+        assert page.tags["XResolution"].value == (1, 1)
+        assert int(page.tags["ResolutionUnit"].value) == 1
+
+    @pytest.mark.parametrize("bit_depth, dtype", [(8, np.uint8), (16, np.uint16), (32, np.float32)])
+    def test_bit_depth_observable_in_output(self, tmp_path, bit_depth, dtype):
+        params = ExportParams(output_dir=tmp_path, bit_depth=bit_depth)
+        out = write_tiff(
+            tmp_path / f"b{bit_depth}.tif",
+            np.zeros((3, 4), dtype=np.uint16),
+            "YX",
+            Calibration(),
+            params,
+        )
+        data, _, _, _ = _read_back(out)
+        assert data.dtype == dtype
+
+    def test_all_singleton_nonspatial_axes(self, tmp_path):
+        params = ExportParams(output_dir=tmp_path, bit_depth=16)
+        out = write_tiff(
+            tmp_path / "single.tif",
+            np.full((1, 1, 1, 1, 1), 7, dtype=np.uint16),
+            "TZCYX",
+            Calibration(),
+            params,
+        )
+        data, _, _, _ = _read_back(out)
+        assert data.max() == 7
+
+    def test_y_equals_1_and_x_equals_1(self, tmp_path):
+        params = ExportParams(output_dir=tmp_path, bit_depth=16)
+        for shape in [(1, 9), (9, 1), (1, 1)]:
+            out = write_tiff(
+                tmp_path / f"s{shape[0]}x{shape[1]}.tif",
+                np.ones(shape, dtype=np.uint16),
+                "YX",
+                Calibration(),
+                params,
+            )
+            data, _, _, _ = _read_back(out)
+            assert data.shape == shape
+
+    def test_existing_output_refused_by_default(self, tmp_path):
+        params = ExportParams(output_dir=tmp_path, bit_depth=16)
+        dest = tmp_path / "out.tif"
+        write_tiff(dest, np.zeros((3, 4), dtype=np.uint16), "YX", Calibration(), params)
+        with pytest.raises(FileExistsError, match="Refusing to overwrite"):
+            write_tiff(dest, np.ones((3, 4), dtype=np.uint16), "YX", Calibration(), params)
+        # Original content untouched.
+        data, _, _, _ = _read_back(dest)
+        assert data.max() == 0
+
+    def test_overwrite_allowed_when_requested(self, tmp_path):
+        write_tiff(
+            tmp_path / "out.tif",
+            np.zeros((3, 4), dtype=np.uint16),
+            "YX",
+            Calibration(),
+            ExportParams(output_dir=tmp_path, bit_depth=16),
+        )
+        out = write_tiff(
+            tmp_path / "out.tif",
+            np.ones((3, 4), dtype=np.uint16),
+            "YX",
+            Calibration(),
+            ExportParams(output_dir=tmp_path, bit_depth=16, overwrite=True),
+        )
+        data, _, _, _ = _read_back(out)
+        assert data.min() == 1
+
+    def test_publish_race_still_refuses_and_cleans_up(self, tmp_path, monkeypatch):
+        import os as _os
+
+        params = ExportParams(output_dir=tmp_path, bit_depth=16)
+        dest = tmp_path / "race.tif"
+
+        def _raise(*args, **kwargs):
+            raise FileExistsError(17, "simulated race")
+
+        monkeypatch.setattr(_os, "link", _raise)
+        with pytest.raises(FileExistsError, match="Refusing to overwrite"):
+            write_tiff(dest, np.zeros((3, 4), dtype=np.uint16), "YX", Calibration(), params)
+        assert not dest.exists()
+        assert [p for p in tmp_path.iterdir() if p.suffix == ".tmp"] == []
+
+    def test_no_temporary_files_left_behind(self, tmp_path):
+        params = ExportParams(output_dir=tmp_path, bit_depth=16)
+        write_tiff(
+            tmp_path / "a.tif", np.zeros((3, 4), dtype=np.uint16), "YX", Calibration(), params
+        )
+        with pytest.raises(FileExistsError):
+            write_tiff(
+                tmp_path / "a.tif", np.zeros((3, 4), dtype=np.uint16), "YX", Calibration(), params
+            )
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["a.tif"]
+
+    def test_failed_write_leaves_no_output(self, tmp_path):
+        with pytest.raises(ValueError, match="out-of-range"):
+            write_tiff(
+                tmp_path / "bad.tif",
+                np.array([0, 999], dtype=np.uint16).reshape(1, 2),
+                "YX",
+                Calibration(),
+                ExportParams(output_dir=tmp_path, bit_depth=8),
+            )
+        assert not (tmp_path / "bad.tif").exists()
+        assert list(tmp_path.iterdir()) == []
+
+    def test_path_escape_rejected(self, tmp_path):
+        params = ExportParams(output_dir=tmp_path / "out", bit_depth=16)
+        with pytest.raises(ValueError, match="escapes output directory"):
+            write_tiff(
+                tmp_path / "elsewhere.tif",
+                np.zeros((3, 4), dtype=np.uint16),
+                "YX",
+                Calibration(),
+                params,
+            )
+
+    def test_non_tif_extension_rejected(self, tmp_path):
+        params = ExportParams(output_dir=tmp_path, bit_depth=16)
+        with pytest.raises(ValueError, match=r"\.tif"):
+            write_tiff(
+                tmp_path / "out.png",
+                np.zeros((3, 4), dtype=np.uint16),
+                "YX",
+                Calibration(),
+                params,
+            )
+
+
+class TestCalibrationValidation:
+    def test_non_numeric_calibration_validated_to_unknown(self):
+        cal = Calibration(pixel_size_x_um="not-a-number", pixel_size_y_um=0.5, z_step_um=2.0)
+        assert cal.validated().pixel_size_x_um is None
+        assert cal.validated().pixel_size_y_um == 0.5
+
+    def test_unstringifiable_calibration_validated_to_unknown(self):
+        assert Calibration(pixel_size_x_um=object()).validated().pixel_size_x_um is None
+
+    def test_nonpositive_calibration_validated_to_unknown(self):
+        cal = Calibration(pixel_size_x_um=-1.0, pixel_size_y_um=float("inf"), z_step_um=0.0)
+        assert cal.validated() == Calibration()
+
+
+class TestConvertDtypeEdgeCases:
+    def test_datetime_dtype_rejected(self):
+        arr = np.array(["2020-01-01"], dtype="datetime64[D]")
+        with pytest.raises(ValueError, match="only real numeric|as 32-bit float"):
+            convert_dtype(arr, 32)
+        with pytest.raises(ValueError, match="only real numeric|as uint"):
+            convert_dtype(arr, 16)
+
+
+class TestNaming:
+    def test_separators_neutralized(self):
+        assert "/" not in sanitize_filename_component("a/b\\c")
+        assert sanitize_filename_component("../x") not in (".", "..", "../x")
+
+    def test_empty_and_dot_segments(self):
+        assert sanitize_filename_component("") == "image"
+        assert sanitize_filename_component(".") == "image"
+        assert sanitize_filename_component("..") == "image"
+
+    def test_reserved_names_prefixed(self):
+        assert sanitize_filename_component("CON") == "_CON"
+        assert sanitize_filename_component("nul") == "_nul"
+
+    def test_long_names_truncated(self):
+        assert len(sanitize_filename_component("a" * 500)) <= 120
+
+    def test_dot_heavy_and_reserved_edge_cases(self):
+        assert sanitize_filename_component("...") == "image"
+        assert sanitize_filename_component("CON...") == "_CON"
+        assert sanitize_filename_component("  spaced  ") == "spaced"
+
+    def test_resolve_within_root(self, tmp_path):
+        out = resolve_within_root(tmp_path, "sub", "a.tif")
+        assert str(out).startswith(str(tmp_path.resolve()))
+        with pytest.raises(ValueError, match="escapes"):
+            resolve_within_root(tmp_path, "..", "evil.tif")

@@ -11,3 +11,9 @@ wheels/
 
 # Local test files
 test_output
+
+# Coverage
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/

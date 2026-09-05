@@ -10,10 +10,10 @@ A fast and reliable CLI tool to convert CZI and LIF microscopy files to TIF form
 - 🔬 Convert CZI and LIF files to TIF format
 - 📏 Preserve spatial scaling/resolution information for Fiji/ImageJ
 - 📁 Batch processing with recursive directory support
-- 🎛️ Configurable bit depth (8, 16, 32-bit)
-- 🔍 Multi-scene and Z-stack support
-- 📊 Comprehensive logging with customizable levels
-- ⚡ Fast processing with efficient memory usage
+- 🎛️ Configurable bit depth (8, 16, 32-bit) with value-preserving conversion policy
+- 🔍 Multi-scene, Z-stack, channel, and time-series support (grayscale T/Z/C data)
+- 📊 Logging to stderr with file logging and quiet mode
+- 🛡️ Safe defaults: existing outputs are never silently overwritten, failures exit nonzero
 
 ## Installation
 
@@ -135,19 +135,27 @@ This approach is ideal for:
 ```bash
 git clone https://github.com/LucaMasin/czi2tif.git
 cd czi2tif
-uv sync --dev
+uv sync
 ```
 
 **Windows:**
 ```cmd
 git clone https://github.com/LucaMasin/czi2tif.git
 cd czi2tif
-uv sync --dev
+uv sync
 
 REM Alternative if you don't have git:
 REM Download ZIP from GitHub and extract to a folder
 REM Open Command Prompt in that folder and run:
-uv sync --dev
+uv sync
+```
+
+`uv sync` installs the project together with the `dev` dependency group
+(pytest, pytest-cov, ruff). Without uv:
+
+```bash
+pip install -e .
+pip install pytest pytest-cov
 ```
 
 ## Usage
@@ -174,13 +182,19 @@ czi2tif /path/to/directory -r
 # Convert with specific bit depth
 czi2tif input.czi --bit-depth 16
 
+# Only convert files whose name contains a substring (case-sensitive)
+czi2tif /path/to/directory --match experiment_01
+
+# Allow replacing existing TIFF outputs (default: refuse)
+czi2tif input.czi --overwrite
+
 # Enable verbose logging
 czi2tif input.czi -v
 
 # Save logs to file
 czi2tif input.czi --log-file conversion.log
 
-# Quiet mode (no console output)
+# Quiet mode: no console output, but the log file still receives logs
 czi2tif input.czi -q --log-file conversion.log
 ```
 
@@ -196,12 +210,14 @@ Arguments:
 
 Options:
   -o, --output PATH           Output directory (default: ./tif)
-  -r, --recursive            Convert all files in subdirectories
-  -v, --verbose              Enable verbose logging
-  -q, --quiet                Disable console logging
-  --log-file PATH            Save logs to file
-  -bd, --bit-depth [8|16|32] Output bit depth (default: 16)
-  --help                     Show this message and exit
+  -r, --recursive             Convert all files in subdirectories
+  -m, --match TEXT            Only convert files whose name contains this substring
+  -v, --verbose               Enable verbose logging
+  -q, --quiet                 Suppress console logging (log file still written)
+  --log-file PATH             Save logs to file
+  -bd, --bit-depth [8|16|32]  Output bit depth (default: 16)
+  --overwrite                 Replace existing TIFF outputs (default: refuse)
+  --help                      Show this message and exit
 ```
 
 ## Examples
@@ -275,15 +291,65 @@ czi2tif batch_data/ -r -q --log-file batch_conversion.log
 
 ## Supported File Formats
 
-- **CZI**: Carl Zeiss Image files (multi-scene, multi-channel, Z-stacks)
-- **LIF**: Leica Image Format files
+- **CZI**: Carl Zeiss Image files (multi-scene, multi-channel, Z-stacks, time series)
+- **LIF**: Leica Image Format files (multi-image, multi-channel, Z-stacks, time series)
 
 ## Output Format
 
-- **TIF/TIFF**: Tagged Image File Format
+- **TIF/TIFF**: Tagged Image File Format, ImageJ hyperstack compatible
 - Preserves spatial scaling information as metadata
 - Compatible with Fiji/ImageJ for accurate measurements
-- Supports 8, 16, and 32-bit output
+- Supports 8, 16, and 32-bit output (see conversion policy below)
+
+## Conversion policy
+
+### Bit depth
+
+- 8 → uint8, 16 → uint16, 32 → float32 (ImageJ grayscale).
+- Pixel values are preserved exactly; there is no implicit contrast
+  normalization or rescaling.
+- Narrowing integer conversions that would clip or wrap are **rejected**
+  with an error (use `--bit-depth 32` for wider output), as are
+  float-to-integer conversions.
+
+### Calibration
+
+- CZI pixel sizes come from the metadata `Distance` values (meters,
+  converted to micrometers); LIF scales are pixels per micrometer and are
+  inverted to physical sizes. TIFF X/Y resolution is pixels per micrometer;
+  ImageJ `spacing` is the physical Z step in micrometers (a scalar, never a
+  tuple, and never the LIF time scale).
+- Unknown calibration (missing, blank, malformed, zero, negative, or
+  non-finite values) is **omitted with a warning**, never fabricated. Partial
+  X/Y calibration is omitted rather than guessed per axis.
+
+### Naming, collisions, and exit status
+
+- CZI scenes become `<stem>_<scene-id>.tif`; LIF images become
+  `<stem>_<index>_<sanitized-name>.tif` (the index disambiguates duplicate
+  names; metadata names are sanitized and can never escape the output
+  directory).
+- Recursive conversion mirrors the input directory tree inside the output
+  directory.
+- Existing TIFFs are **never overwritten** unless `--overwrite` is given.
+  Files are written to a temporary sibling and published atomically.
+- Batch runs continue past failures but exit **nonzero** if any conversion
+  failed; a single failed conversion also exits nonzero. `--match` with no
+  matches is a successful no-op.
+
+## Limitations
+
+- Processing is in-memory per scene/image; files larger than available RAM
+  are not supported (there is no out-of-core or slice-by-slice streaming).
+- Only grayscale T/Z/C/Y/X data is converted. RGB/samples-per-pixel, views,
+  rotations, illumination, and phase dimensions are rejected with an error
+  instead of being silently dropped.
+- Tiled LIF images (mosaic positions) and non-XY LIF acquisitions are
+  rejected: exporting only the first tile/plane would be silently wrong.
+- Real-reader end-to-end coverage depends on proprietary sample files; the
+  test suite validates reader fakes through the real TIFF writer plus
+  round-trip calibration checks. Open representative outputs in Fiji to
+  confirm dimensions and physical calibration for your instrument.
 
 ## Technical Details
 
@@ -297,15 +363,10 @@ The tool automatically extracts and converts spatial resolution information from
 ### Multi-dimensional Data
 
 - **Scenes**: Multiple fields of view are saved as separate TIF files
-- **Z-stacks**: Preserved as multi-page TIF files
-- **Channels**: Handled appropriately based on file structure
-- **Time series**: Supported where present in source files
-
-### Memory Efficiency
-
-- Processes images slice-by-slice for large datasets
-- Optimized for minimal memory footprint
-- Handles files larger than available RAM
+- **Z-stacks**: Preserved as multi-page TIF files with physical Z spacing
+- **Channels**: Preserved along the ImageJ channel axis
+- **Time series**: Preserved along the ImageJ frame axis
+- **Mosaics**: Each CZI scene is exported using its own bounding box
 
 ## Requirements
 
@@ -360,7 +421,8 @@ uv tool install --force czi2tif  # Force reinstall
 
 **Out of memory errors with large files:**
 ```bash
-# Process files individually instead of batch processing
+# Conversion is in-memory per scene/image; process large files individually
+# and ensure RAM covers the largest scene plus output buffering
 czi2tif large_file.czi --verbose  # Monitor progress
 ```
 
@@ -373,19 +435,18 @@ czi2tif large_file.czi --verbose  # Monitor progress
 # With uv (recommended)
 uv run pytest
 
-# With pip
-pip install -e ".[dev]"
-pytest
+# With coverage (pytest-cov is in the dev group)
+uv run pytest --cov=src/czi2tif --cov-report=term-missing
+
+# Lint and format check
+uv run ruff check src tests
+uv run ruff format --check src tests
 ```
 
 **Windows Command Prompt:**
 ```cmd
 REM With uv (recommended)
 uv run pytest
-
-REM With pip
-pip install -e ".[dev]"
-pytest
 ```
 
 ### Project Structure
@@ -394,10 +455,11 @@ pytest
 czi2tif/
 ├── src/czi2tif/          # Main package
 │   ├── czi2tif.py        # CLI interface
-│   ├── read.py           # File reading and processing
-│   ├── export.py         # Export configuration
-│   └── logging.py        # Logging utilities
+│   ├── read.py           # CZI/LIF reading and scene assembly
+│   ├── export.py         # TIFF export boundary (axes, dtype, calibration)
+│   └── logging.py        # CLI logging setup
 ├── tests/                # Test suite
+├── .github/workflows/    # CI (tests + lint on Linux/Windows, py3.11/3.13)
 ├── pyproject.toml        # Project configuration
 └── README.md            # This file
 ```
@@ -406,7 +468,7 @@ czi2tif/
 
 1. Fork the repository
 2. Create a feature branch: `git checkout -b feature-name`
-3. Install development dependencies: `uv sync --dev`
+3. Install development dependencies: `uv sync`
 4. Make your changes and add tests
 5. Run tests: `uv run pytest`
 6. Submit a pull request

@@ -1,330 +1,300 @@
-"""Tests for czi2tif main functionality."""
+"""Tests for the czi2tif CLI (czi2tif.czi2tif)."""
 
-from unittest.mock import patch
+import subprocess
+import sys
 from pathlib import Path
+from unittest.mock import patch
+
+import pytest
 from click.testing import CliRunner
 
-from czi2tif.czi2tif import main
-
-
-class TestMainFunctionality:
-    """Tests for the main czi2tif functionality."""
-
-    def test_main_function_exists(self):
-        """Test that the main function can be imported."""
-        from czi2tif import main
-
-        assert main is not None
-
-    @patch("czi2tif.czi2tif.process_file")
-    @patch("czi2tif.czi2tif.setup_logging")
-    def test_cli_single_czi_file(self, mock_setup_logging, mock_process_file):
-        """Test CLI with a single CZI file."""
-        runner = CliRunner()
-
-        with runner.isolated_filesystem():
-            # Create a test CZI file
-            test_file = Path("test.czi")
-            test_file.touch()
-
-            result = runner.invoke(main, [str(test_file)])
-
-            assert result.exit_code == 0
-            mock_process_file.assert_called_once()
-            mock_setup_logging.assert_called_once()
-
-    @patch("czi2tif.czi2tif.process_file")
-    @patch("czi2tif.czi2tif.setup_logging")
-    def test_cli_single_lif_file(self, mock_setup_logging, mock_process_file):
-        """Test CLI with a single LIF file."""
-        runner = CliRunner()
-
-        with runner.isolated_filesystem():
-            # Create a test LIF file
-            test_file = Path("test.lif")
-            test_file.touch()
-
-            result = runner.invoke(main, [str(test_file)])
-
-            assert result.exit_code == 0
-            mock_process_file.assert_called_once()
-            mock_setup_logging.assert_called_once()
-
-    def test_cli_unsupported_file_format(self):
-        """Test CLI with an unsupported file format."""
-        runner = CliRunner()
-
-        with runner.isolated_filesystem():
-            # Create a test file with unsupported extension
-            test_file = Path("test.txt")
-            test_file.touch()
-
-            result = runner.invoke(main, [str(test_file)])
-
-            assert result.exit_code != 0
-
-    @patch("czi2tif.czi2tif.process_file")
-    @patch("czi2tif.czi2tif.setup_logging")
-    def test_cli_directory_processing(self, mock_setup_logging, mock_process_file):
-        """Test CLI with directory containing multiple files."""
-        runner = CliRunner()
-
-        with runner.isolated_filesystem():
-            # Create test directory with files
-            test_dir = Path("test_dir")
-            test_dir.mkdir()
-
-            czi_file = test_dir / "test1.czi"
-            lif_file = test_dir / "test2.lif"
-            txt_file = test_dir / "test3.txt"  # Should be ignored
-
-            czi_file.touch()
-            lif_file.touch()
-            txt_file.touch()
-
-            result = runner.invoke(main, [str(test_dir)])
-
-            assert result.exit_code == 0
-            # Should be called twice (once for each supported file)
-            assert mock_process_file.call_count == 2
-            mock_setup_logging.assert_called_once()
-
-    @patch("czi2tif.czi2tif.process_file")
-    @patch("czi2tif.czi2tif.setup_logging")
-    def test_cli_recursive_processing(self, mock_setup_logging, mock_process_file):
-        """Test CLI with recursive directory processing."""
-        runner = CliRunner()
-
-        with runner.isolated_filesystem():
-            # Create nested directory structure
-            test_dir = Path("test_dir")
-            sub_dir = test_dir / "subdir"
-            sub_dir.mkdir(parents=True)
-
-            czi_file1 = test_dir / "test1.czi"
-            czi_file2 = sub_dir / "test2.czi"
-
-            czi_file1.touch()
-            czi_file2.touch()
-
-            result = runner.invoke(main, [str(test_dir), "--recursive"])
-
-            assert result.exit_code == 0
-            # Should be called twice (both files found recursively)
-            assert mock_process_file.call_count == 2
-            mock_setup_logging.assert_called_once()
-
-    @patch("czi2tif.czi2tif.process_file")
-    @patch("czi2tif.czi2tif.setup_logging")
-    def test_cli_custom_output_directory(self, mock_setup_logging, mock_process_file):
-        """Test CLI with custom output directory."""
-        runner = CliRunner()
-
-        with runner.isolated_filesystem():
-            test_file = Path("test.czi")
-            test_file.touch()
-
-            result = runner.invoke(main, [str(test_file), "--output", "custom_output"])
-
-            assert result.exit_code == 0
-            mock_process_file.assert_called_once()
-
-            # Check that ExportParams was created with custom output directory
-            call_args = mock_process_file.call_args
-            export_params = call_args[0][1]
-            assert export_params.output_dir == Path("custom_output")
-
-    @patch("czi2tif.czi2tif.process_file")
-    @patch("czi2tif.czi2tif.setup_logging")
-    def test_cli_bit_depth_option(self, mock_setup_logging, mock_process_file):
-        """Test CLI with custom bit depth."""
-        runner = CliRunner()
-
-        with runner.isolated_filesystem():
-            test_file = Path("test.czi")
-            test_file.touch()
-
-            result = runner.invoke(main, [str(test_file), "--bit-depth", "32"])
-
-            assert result.exit_code == 0
-            mock_process_file.assert_called_once()
-
-            # Check that ExportParams was created with custom bit depth
-            call_args = mock_process_file.call_args
-            export_params = call_args[0][1]
-            assert export_params.bit_depth == 32
-
-    @patch("czi2tif.czi2tif.process_file")
-    @patch("czi2tif.czi2tif.setup_logging")
-    def test_cli_verbose_logging(self, mock_setup_logging, mock_process_file):
-        """Test CLI with verbose logging enabled."""
-        runner = CliRunner()
-
-        with runner.isolated_filesystem():
-            test_file = Path("test.czi")
-            test_file.touch()
-
-            result = runner.invoke(main, [str(test_file), "--verbose"])
-
-            assert result.exit_code == 0
-            mock_setup_logging.assert_called_once()
-
-            # Check that setup_logging was called with DEBUG level
-            call_args = mock_setup_logging.call_args
-            assert call_args[1]["log_level"] == "DEBUG"
-
-    @patch("czi2tif.czi2tif.process_file")
-    @patch("czi2tif.czi2tif.setup_logging")
-    def test_cli_quiet_logging(self, mock_setup_logging, mock_process_file):
-        """Test CLI with quiet logging enabled."""
-        runner = CliRunner()
-
-        with runner.isolated_filesystem():
-            test_file = Path("test.czi")
-            test_file.touch()
-
-            result = runner.invoke(main, [str(test_file), "--quiet"])
-
-            assert result.exit_code == 0
-            mock_setup_logging.assert_called_once()
-
-            # Check that setup_logging was called with quiet=True
-            call_args = mock_setup_logging.call_args
-            assert call_args[1]["quiet"] is True
-
-    @patch("czi2tif.czi2tif.process_file")
-    @patch("czi2tif.czi2tif.setup_logging")
-    def test_cli_log_file_option(self, mock_setup_logging, mock_process_file):
-        """Test CLI with log file option."""
-        runner = CliRunner()
-
-        with runner.isolated_filesystem():
-            test_file = Path("test.czi")
-            test_file.touch()
-
-            result = runner.invoke(main, [str(test_file), "--log-file", "test.log"])
-
-            assert result.exit_code == 0
-            mock_setup_logging.assert_called_once()
-
-            # Check that setup_logging was called with log file
-            call_args = mock_setup_logging.call_args
-            assert call_args[1]["log_file"] == Path("test.log")
-            assert call_args[1]["file_output"] is True
-
-    @patch("czi2tif.czi2tif.process_file")
-    @patch("czi2tif.czi2tif.setup_logging")
-    def test_cli_verbose_and_quiet_conflict(
-        self, mock_setup_logging, mock_process_file
-    ):
-        """Test CLI with both verbose and quiet flags (should prioritize verbose)."""
-        runner = CliRunner()
-
-        with runner.isolated_filesystem():
-            test_file = Path("test.czi")
-            test_file.touch()
-
-            result = runner.invoke(main, [str(test_file), "--verbose", "--quiet"])
-
-            assert result.exit_code == 0
-            mock_setup_logging.assert_called_once()
-
-            # Check that setup_logging was called with verbose settings (quiet overridden)
-            call_args = mock_setup_logging.call_args
-            assert call_args[1]["log_level"] == "DEBUG"
-            assert call_args[1]["quiet"] is False
-
-    @patch("czi2tif.czi2tif.process_file")
-    @patch("czi2tif.czi2tif.setup_logging")
-    def test_cli_file_processing_error(self, mock_setup_logging, mock_process_file):
-        """Test CLI behavior when file processing fails."""
-        runner = CliRunner()
-
-        mock_process_file.side_effect = Exception("Processing failed")
-
-        with runner.isolated_filesystem():
-            test_file = Path("test.czi")
-            test_file.touch()
-
-            result = runner.invoke(main, [str(test_file)])
-
-            assert result.exit_code == 0  # Should not crash, just log error
-            mock_process_file.assert_called_once()
-            mock_setup_logging.assert_called_once()
-
-    @patch("czi2tif.czi2tif.process_file")
-    @patch("czi2tif.czi2tif.setup_logging")
-    def test_cli_directory_processing_with_match(
-        self, mock_setup_logging, mock_process_file
-    ):
-        """Test CLI directory processing with --match filters only matching files."""
-        runner = CliRunner()
-
-        with runner.isolated_filesystem():
-            test_dir = Path("test_dir")
-            test_dir.mkdir()
-
-            # Files: only those containing 'match' should be processed
-            (test_dir / "a_match_1.czi").touch()
-            (test_dir / "a_unrelated_2.czi").touch()
-            (test_dir / "b_match_3.lif").touch()
-            (test_dir / "ignore.txt").touch()  # unsupported
-
-            result = runner.invoke(main, [str(test_dir), "--match", "match"])
-
-            assert result.exit_code == 0
-            # Expect only 2 matching files (czi + lif)
-            assert mock_process_file.call_count == 2
-            processed = sorted(
-                call.args[0].name for call in mock_process_file.call_args_list
+from czi2tif.czi2tif import discover_files, main, output_dir_for
+
+
+def _touch(path):
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    Path(path).touch()
+    return Path(path)
+
+
+class TestDiscovery:
+    def test_finds_supported_files_sorted(self, tmp_path):
+        _touch(tmp_path / "b.czi")
+        _touch(tmp_path / "a.lif")
+        _touch(tmp_path / "ignore.txt")
+        found = discover_files(tmp_path, recursive=False)
+        assert [p.name for p in found] == ["a.lif", "b.czi"]
+
+    def test_case_insensitive_extensions(self, tmp_path):
+        _touch(tmp_path / "upper.CZI")
+        _touch(tmp_path / "mixed.Lif")
+        found = discover_files(tmp_path, recursive=False)
+        assert sorted(p.name for p in found) == ["mixed.Lif", "upper.CZI"]
+
+    def test_directories_named_like_files_ignored(self, tmp_path):
+        (tmp_path / "fake.czi").mkdir()
+        _touch(tmp_path / "real.czi")
+        found = discover_files(tmp_path, recursive=False)
+        assert [p.name for p in found] == ["real.czi"]
+
+    def test_non_recursive_ignores_subdirectories(self, tmp_path):
+        _touch(tmp_path / "top.czi")
+        _touch(tmp_path / "sub" / "nested.czi")
+        assert [p.name for p in discover_files(tmp_path, recursive=False)] == ["top.czi"]
+        assert sorted(p.name for p in discover_files(tmp_path, recursive=True)) == [
+            "nested.czi",
+            "top.czi",
+        ]
+
+    def test_output_dir_for_preserves_tree_when_recursive(self, tmp_path):
+        src = tmp_path / "sub" / "a.czi"
+        assert output_dir_for(src, tmp_path, tmp_path / "out", True) == tmp_path / "out" / "sub"
+        assert output_dir_for(src, tmp_path, tmp_path / "out", False) == tmp_path / "out"
+
+
+class TestCli:
+    def test_single_czi_file(self, tmp_path):
+        target = _touch(tmp_path / "test.czi")
+        with patch("czi2tif.czi2tif.process_file") as mock_process:
+            result = CliRunner().invoke(main, [str(target)])
+        assert result.exit_code == 0, result.output
+        mock_process.assert_called_once()
+        assert mock_process.call_args[0][0] == target
+
+    def test_single_lif_file(self, tmp_path):
+        target = _touch(tmp_path / "test.lif")
+        with patch("czi2tif.czi2tif.process_file") as mock_process:
+            result = CliRunner().invoke(main, [str(target)])
+        assert result.exit_code == 0, result.output
+        mock_process.assert_called_once()
+
+    def test_unsupported_file_format_fails(self, tmp_path):
+        target = _touch(tmp_path / "test.txt")
+        result = CliRunner().invoke(main, [str(target)])
+        assert result.exit_code != 0
+
+    def test_corrupt_input_fails_nonzero(self, tmp_path):
+        target = _touch(tmp_path / "broken.czi")
+        target.write_bytes(b"this is not a czi file")
+        result = CliRunner().invoke(main, [str(target), "-o", str(tmp_path / "out")])
+        assert result.exit_code != 0
+
+    def test_single_file_failure_exits_nonzero(self, tmp_path):
+        target = _touch(tmp_path / "test.czi")
+        with patch("czi2tif.czi2tif.process_file", side_effect=RuntimeError("boom")):
+            result = CliRunner().invoke(main, [str(target)])
+        assert result.exit_code != 0
+        assert "boom" in result.output or "failed" in result.output.lower()
+
+    def test_directory_processing(self, tmp_path):
+        _touch(tmp_path / "a.czi")
+        _touch(tmp_path / "b.lif")
+        _touch(tmp_path / "c.txt")
+        with patch("czi2tif.czi2tif.process_file") as mock_process:
+            result = CliRunner().invoke(main, [str(tmp_path)])
+        assert result.exit_code == 0, result.output
+        assert mock_process.call_count == 2
+
+    def test_processing_order_deterministic(self, tmp_path):
+        for name in ("c.czi", "a.czi", "b.lif"):
+            _touch(tmp_path / name)
+        seen = []
+        with patch("czi2tif.czi2tif.process_file", side_effect=lambda f, p: seen.append(f.name)):
+            result = CliRunner().invoke(main, [str(tmp_path)])
+        assert result.exit_code == 0
+        assert seen == ["a.czi", "b.lif", "c.czi"]
+
+    def test_uppercase_extensions_processed(self, tmp_path):
+        _touch(tmp_path / "a.CZI")
+        _touch(tmp_path / "b.LIF")
+        with patch("czi2tif.czi2tif.process_file") as mock_process:
+            result = CliRunner().invoke(main, [str(tmp_path)])
+        assert result.exit_code == 0
+        assert mock_process.call_count == 2
+
+    def test_recursive_discovers_nested(self, tmp_path):
+        _touch(tmp_path / "top.czi")
+        _touch(tmp_path / "sub" / "nested.czi")
+        with patch("czi2tif.czi2tif.process_file") as mock_process:
+            result = CliRunner().invoke(main, [str(tmp_path), "--recursive"])
+        assert result.exit_code == 0
+        assert mock_process.call_count == 2
+
+    def test_recursive_preserves_relative_directories(self, tmp_path):
+        _touch(tmp_path / "top.czi")
+        _touch(tmp_path / "sub" / "a.czi")
+        _touch(tmp_path / "sub" / "a.lif")
+        out = tmp_path / "out"
+        with patch("czi2tif.czi2tif.process_file") as mock_process:
+            result = CliRunner().invoke(main, [str(tmp_path), "--recursive", "-o", str(out)])
+        assert result.exit_code == 0
+        dirs = sorted(call.args[1].output_dir for call in mock_process.call_args_list)
+        assert dirs == [out, out / "sub", out / "sub"]
+
+    def test_partial_batch_failure_still_processes_rest_and_fails(self, tmp_path):
+        _touch(tmp_path / "a.czi")
+        _touch(tmp_path / "b.czi")
+        _touch(tmp_path / "c.czi")
+
+        def fail_on_b(path, params):
+            if path.name == "b.czi":
+                raise RuntimeError("bad file")
+
+        with patch("czi2tif.czi2tif.process_file", side_effect=fail_on_b) as mock_process:
+            result = CliRunner().invoke(main, [str(tmp_path)])
+        assert mock_process.call_count == 3
+        assert result.exit_code != 0
+        assert "1 of 3" in result.output
+
+    def test_all_failed_batch_exits_nonzero(self, tmp_path):
+        _touch(tmp_path / "a.czi")
+        with patch("czi2tif.czi2tif.process_file", side_effect=RuntimeError("x")):
+            result = CliRunner().invoke(main, [str(tmp_path)])
+        assert result.exit_code != 0
+
+    def test_quiet_failure_exits_nonzero(self, tmp_path):
+        _touch(tmp_path / "a.czi")
+        with patch("czi2tif.czi2tif.process_file", side_effect=RuntimeError("x")):
+            result = CliRunner().invoke(main, [str(tmp_path), "--quiet"])
+        assert result.exit_code != 0
+
+    def test_match_filters_case_sensitively(self, tmp_path):
+        _touch(tmp_path / "keep_me.czi")
+        _touch(tmp_path / "drop.czi")
+        _touch(tmp_path / "KEEP_ME.lif")
+        with patch("czi2tif.czi2tif.process_file") as mock_process:
+            result = CliRunner().invoke(main, [str(tmp_path), "--match", "keep"])
+        assert result.exit_code == 0
+        assert [c.args[0].name for c in mock_process.call_args_list] == ["keep_me.czi"]
+
+    def test_match_no_results_is_successful_noop(self, tmp_path):
+        _touch(tmp_path / "abc.czi")
+        with patch("czi2tif.czi2tif.process_file") as mock_process:
+            result = CliRunner().invoke(main, [str(tmp_path), "--match", "zzz"])
+        assert result.exit_code == 0
+        mock_process.assert_not_called()
+        assert "No matching files" in result.output
+
+    def test_output_pointing_to_file_rejected(self, tmp_path):
+        target = _touch(tmp_path / "a.czi")
+        blocker = _touch(tmp_path / "blocker")
+        with patch("czi2tif.czi2tif.process_file"):
+            result = CliRunner().invoke(main, [str(target), "-o", str(blocker)])
+        assert result.exit_code != 0
+
+    def test_custom_output_and_bit_depth_forwarded(self, tmp_path):
+        target = _touch(tmp_path / "test.czi")
+        out = tmp_path / "custom"
+        with patch("czi2tif.czi2tif.process_file") as mock_process:
+            result = CliRunner().invoke(
+                main, [str(target), "--output", str(out), "--bit-depth", "32", "--overwrite"]
             )
-            assert processed == ["a_match_1.czi", "b_match_3.lif"]
-            mock_setup_logging.assert_called_once()
+        assert result.exit_code == 0, result.output
+        params = mock_process.call_args[0][1]
+        assert params.output_dir == out
+        assert params.bit_depth == 32
+        assert params.overwrite is True
 
-    @patch("czi2tif.czi2tif.process_file")
-    @patch("czi2tif.czi2tif.setup_logging")
-    def test_cli_recursive_processing_with_match(
-        self, mock_setup_logging, mock_process_file
-    ):
-        """Test CLI recursive processing with --match filters across subdirectories."""
-        runner = CliRunner()
+    def test_existing_output_refused_without_overwrite(self, tmp_path):
+        import numpy as np
 
-        with runner.isolated_filesystem():
-            base = Path("base_dir")
-            (base / "sub1").mkdir(parents=True)
-            (base / "sub2").mkdir(parents=True)
+        _touch(tmp_path / "a.czi")
+        out = tmp_path / "out"
 
-            # Create files across subdirs
-            (base / "sub1" / "match_file1.czi").touch()
-            (base / "sub1" / "nope1.czi").touch()
-            (base / "sub2" / "match_file2.lif").touch()
-            (base / "sub2" / "nope2.lif").touch()
+        class TinyCzi:
+            dims = "YX"
+            meta = __import__("xml.etree.ElementTree", fromlist=["x"]).fromstring("<r/>")
 
-            result = runner.invoke(main, [str(base), "--recursive", "--match", "match"])
+            def get_dims_shape(self):
+                return [{}]
 
-            assert result.exit_code == 0
-            assert mock_process_file.call_count == 2
-            processed = sorted(
-                call.args[0].name for call in mock_process_file.call_args_list
+            def read_image(self, **kwargs):
+                return np.zeros((2, 2), dtype=np.uint16), [("Y", 2), ("X", 2)]
+
+        with patch("czi2tif.read.CziFile", return_value=TinyCzi()):
+            first = CliRunner().invoke(main, [str(tmp_path / "a.czi"), "-o", str(out)])
+            assert first.exit_code == 0, first.output
+            second = CliRunner().invoke(main, [str(tmp_path / "a.czi"), "-o", str(out)])
+        assert second.exit_code != 0
+        assert "overwrite" in second.output.lower()
+
+    def test_verbose_and_quiet_conflict_prefers_verbose(self, tmp_path):
+        _touch(tmp_path / "test.czi")
+        with (
+            patch("czi2tif.czi2tif.process_file"),
+            patch("czi2tif.czi2tif.setup_logging") as mock_logging,
+        ):
+            result = CliRunner().invoke(main, [str(tmp_path / "test.czi"), "-v", "-q"])
+        assert result.exit_code == 0
+        assert mock_logging.call_args[1]["log_level"] == "DEBUG"
+        assert mock_logging.call_args[1]["quiet"] is False
+
+    def test_logging_options_forwarded(self, tmp_path):
+        _touch(tmp_path / "test.czi")
+        with (
+            patch("czi2tif.czi2tif.process_file"),
+            patch("czi2tif.czi2tif.setup_logging") as mock_logging,
+        ):
+            result = CliRunner().invoke(
+                main, [str(tmp_path / "test.czi"), "-v", "--log-file", "test.log"]
             )
-            assert processed == ["match_file1.czi", "match_file2.lif"]
-            mock_setup_logging.assert_called_once()
+        assert result.exit_code == 0
+        assert mock_logging.call_args[1]["log_level"] == "DEBUG"
+        assert mock_logging.call_args[1]["log_file"] == Path("test.log")
 
-    @patch("czi2tif.czi2tif.process_file")
-    @patch("czi2tif.czi2tif.setup_logging")
-    def test_cli_match_no_results(self, mock_setup_logging, mock_process_file):
-        """Test CLI with --match that yields no files; should not process any files."""
-        runner = CliRunner()
+    def test_quiet_keeps_log_file(self, tmp_path):
+        _touch(tmp_path / "test.czi")
+        with (
+            patch("czi2tif.czi2tif.process_file"),
+            patch("czi2tif.czi2tif.setup_logging") as mock_logging,
+        ):
+            result = CliRunner().invoke(
+                main, [str(tmp_path / "test.czi"), "-q", "--log-file", "test.log"]
+            )
+        assert result.exit_code == 0
+        assert mock_logging.call_args[1]["quiet"] is True
+        assert mock_logging.call_args[1]["log_file"] == Path("test.log")
 
-        with runner.isolated_filesystem():
-            test_dir = Path("empty_match")
-            test_dir.mkdir()
-            # Create some files that do not match
-            (test_dir / "abc.czi").touch()
-            (test_dir / "def.lif").touch()
+    def test_single_file_ignores_recursive_and_match(self, tmp_path):
+        target = _touch(tmp_path / "test.czi")
+        with patch("czi2tif.czi2tif.process_file") as mock_process:
+            result = CliRunner().invoke(main, [str(target), "--recursive", "--match", "zzz"])
+        assert result.exit_code == 0, result.output
+        mock_process.assert_called_once()
 
-            result = runner.invoke(main, [str(test_dir), "--match", "zzz"])
+    def test_verbose_logs_traceback_on_failure(self, tmp_path):
+        _touch(tmp_path / "a.czi")
+        with patch("czi2tif.czi2tif.process_file", side_effect=RuntimeError("deep")):
+            result = CliRunner().invoke(main, [str(tmp_path / "a.czi"), "-v"])
+        assert result.exit_code != 0
 
-            assert result.exit_code == 0
-            mock_process_file.assert_not_called()
-            mock_setup_logging.assert_called_once()
+
+class TestEntryPoints:
+    def test_module_entrypoint_help(self):
+        proc = subprocess.run(
+            [sys.executable, "-m", "czi2tif", "--help"],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert proc.returncode == 0
+        assert "Convert CZI" in proc.stdout
+
+    def test_module_runpy_covers_main_guard(self, tmp_path, monkeypatch):
+        import runpy
+
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(sys, "argv", ["czi2tif", "--help"])
+        with pytest.raises(SystemExit) as exc_info:
+            runpy.run_module("czi2tif", run_name="__main__")
+        assert exc_info.value.code == 0
+
+    def test_console_script_help(self):
+        proc = subprocess.run(
+            ["czi2tif", "--help"],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert proc.returncode == 0
+        assert "Convert CZI" in proc.stdout

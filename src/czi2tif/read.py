@@ -1,313 +1,528 @@
-from typing import Union, Tuple, List, Dict
-from pathlib import Path
+"""Readers for CZI and LIF microscopy files.
+
+Both formats produce the same contract: a ``(T, Z, C, Y, X)`` array with
+explicit axis labels, plus a :class:`~czi2tif.export.Calibration` in physical
+units. Serialization lives in :mod:`czi2tif.export`; this module only reads,
+assembles, and names images.
+
+Dimension intervals from ``get_dims_shape`` are start-inclusive /
+end-exclusive ``(start, end)`` pairs: a scene range ``S=(1, 2)`` contains the
+single scene ``1`` (``S=(1, 1)`` is empty).
+"""
+
+from __future__ import annotations
+
+import logging
 import xml.etree.ElementTree as ET
+from pathlib import Path
+from typing import Dict, List, Mapping, Sequence, Tuple
 
 import numpy as np
 from aicspylibczi import CziFile
-from tifffile import imwrite, RESUNIT
-
-from czi2tif.logging import configure_module_logger
-from czi2tif.export import ExportParams
 from readlif.reader import LifFile
 
-# Set up module logger
-logger = configure_module_logger(__name__)
+from czi2tif.export import (
+    Calibration,
+    ExportParams,
+    resolve_within_root,
+    sanitize_filename_component,
+    write_tiff,
+)
 
-Pathlike = Union[str, Path]
-CziShape = List[Dict[str, Tuple[int, ...]]]
+logger = logging.getLogger(__name__)
+
+Pathlike = str | Path
+# Dimension intervals as returned by CziFile.get_dims_shape().
+CziShape = List[Dict[str, Tuple[int, int]]]
+SUPPORTED_SUFFIXES = (".czi", ".lif")
+
+# Image dimensions carried through the TZCYX contract.
+_IMAGE_DIMS = ("S", "T", "C", "Z", "Y", "X")
+# Non-image dimensions that are rejected when non-singleton (views,
+# rotations, illumination, phases, samples-per-pixel/RGB, ...). Mosaic tiles
+# are handled by dispatch, not squeezed away.
+_UNSUPPORTED_DIMS = ("V", "H", "I", "R", "A", "B")
 
 
-def read_czi(czi_file: Pathlike) -> CziFile:
-    """Read a CZI file and return CziFile object."""
-    logger.debug(f"Reading CZI file: {czi_file}")
+# ---------------------------------------------------------------------------
+# CZI calibration
+# ---------------------------------------------------------------------------
+
+
+def _local_name(tag: str) -> str:
+    return tag.rpartition("}")[2]
+
+
+def _find_distance_values(meta: ET.Element) -> Dict[str, str | None]:
+    """Collect Distance Value texts keyed by Id, ignoring XML namespaces."""
+    values: Dict[str, str | None] = {}
+    for element in meta.iter():
+        if _local_name(element.tag) != "Distance":
+            continue
+        axis_id = element.get("Id")
+        if axis_id not in ("X", "Y", "Z"):
+            continue
+        text: str | None = None
+        for child in element:
+            if _local_name(child.tag) == "Value":
+                text = child.text
+                break
+        # Later elements win; duplicates are not expected in CZI metadata.
+        values[axis_id] = text
+    return values
+
+
+def _pixel_size_um(text: str | None, axis: str) -> float | None:
+    """Convert a CZI Distance Value (meters) to a pixel size in micrometers."""
+    if text is None or not text.strip():
+        logger.debug("No %s calibration in CZI metadata.", axis)
+        return None
     try:
-        czi_obj = CziFile(czi_file)
-        logger.debug(f"Successfully loaded CZI file: {czi_file}")
-        return czi_obj
-    except Exception as e:
-        logger.error(f"Failed to read CZI file {czi_file}: {e}")
-        raise
+        meters = float(text)
+    except (TypeError, ValueError):
+        logger.warning("Ignoring malformed %s calibration value %r.", axis, text)
+        return None
+    size_um = meters * 1e6
+    if not np.isfinite(size_um) or size_um <= 0:
+        logger.warning("Ignoring non-positive or non-finite %s calibration %r.", axis, text)
+        return None
+    return size_um
 
 
-def get_resolution(metadata: ET.Element) -> Tuple[float, ...]:
-    """Get the resolution from the czi metadata."""
-    logger.debug("Extracting resolution from CZI metadata")
+def get_calibration(meta: ET.Element) -> Calibration:
+    """Extract physical pixel sizes from CZI metadata.
 
-    root = ET.ElementTree(metadata).getroot()
+    Missing axes stay ``None`` (unknown calibration is reported, never
+    fabricated); a missing X axis no longer discards available Y/Z data.
+    """
+    values = _find_distance_values(meta)
+    if "X" not in values:
+        logger.warning("No X calibration in CZI metadata; unknown axes stay uncalibrated.")
+    return Calibration(
+        pixel_size_x_um=_pixel_size_um(values.get("X"), "X"),
+        pixel_size_y_um=_pixel_size_um(values.get("Y"), "Y"),
+        z_step_um=_pixel_size_um(values.get("Z"), "Z"),
+    )
 
-    distance_element = root.find(".//Distance[@Id='X']/Value")  # type: ignore
-    if distance_element is None:
-        logger.warning("No resolution found in metadata. Assuming 1 pixel per micron.")
-        return (1, 1, 1)
-    else:
-        res_x = float(distance_element.text)  # type: ignore
-        logger.debug(f"Found X resolution: {res_x}")
-        # convert to pixels per micron
-        res_x = 1 / (res_x * 1e6)
 
-        distance_element = root.find(".//Distance[@Id='Y']/Value")  # type: ignore
-        res_y = float(distance_element.text)  # type: ignore
-        logger.debug(f"Found Y resolution: {res_y}")
+# ---------------------------------------------------------------------------
+# CZI dimension handling
+# ---------------------------------------------------------------------------
 
-        # convert to pixels per micron
-        res_y = 1 / (res_y * 1e6)
 
-        distance_element = root.find(".//Distance[@Id='Z']/Value")  # type: ignore
-        if distance_element is not None and distance_element.text is not None:
-            try:
-                res_z = float(distance_element.text)
-                logger.debug(f"Found Z resolution: {res_z}")
-                # convert to pixels per micron
-                res_z = 1 / (res_z * 1e6)
-                final_resolution = (res_x, res_y, res_z)
-                logger.info(
-                    f"Extracted resolution (pixels/micron): X={res_x:.6f}, Y={res_y:.6f}, Z={res_z:.6f}"
+def _interval(entry: Mapping[str, Tuple[int, int]], dim: str) -> Tuple[int, int]:
+    """Return ``(start, size)`` for a dimension interval (absent -> (0, 1))."""
+    if dim not in entry:
+        return (0, 1)
+    start, end = int(entry[dim][0]), int(entry[dim][1])
+    if end < start:
+        raise ValueError(f"Invalid {dim} interval {(start, end)}: end precedes start.")
+    return (start, end - start)
+
+
+def _required_interval(entry: Mapping[str, Tuple[int, int]], dim: str) -> Tuple[int, int]:
+    """Return a non-empty interval required for an image dimension."""
+    start, size = _interval(entry, dim)
+    if size < 1:
+        raise ValueError(f"Invalid empty {dim} interval in shape entry: {entry[dim]!r}.")
+    return start, size
+
+
+def _scene_ids(shape: CziShape, dims: str) -> List[int]:
+    """Return every actual scene ID (never shape-list indexes)."""
+    if "S" not in dims:
+        if len(shape) != 1:
+            raise ValueError(
+                f"File has no S dimension but {len(shape)} shape entries; cannot assign scenes."
+            )
+        return [0]
+    ids: List[int] = []
+    for entry in shape:
+        if "S" not in entry:
+            continue
+        start, size = _interval(entry, "S")
+        ids.extend(range(start, start + size))
+    ids = list(dict.fromkeys(ids))
+    if not ids:
+        raise ValueError("File declares an S dimension but no scene intervals.")
+    return ids
+
+
+def _shape_for_scene(shape: CziShape, scene_id: int, dims: str) -> Dict[str, Tuple[int, int]]:
+    """Return the shape dictionary applicable to ``scene_id``.
+
+    A single homogeneous shape dictionary is reused for every scene; it is
+    never indexed by scene ID.
+    """
+    if "S" not in dims:
+        return shape[0]
+    if len(shape) == 1:
+        entry = shape[0]
+        if "S" in entry:
+            start, size = _interval(entry, "S")
+            if not (start <= scene_id < start + size):
+                raise ValueError(
+                    f"Scene {scene_id} outside homogeneous scene range ({start}, {start + size})."
                 )
-            except (AttributeError, TypeError, ValueError):
-                final_resolution = (res_x, res_y)
-                logger.debug("Error processing Z resolution, using 2D resolution")
-                logger.info(
-                    f"Extracted resolution (pixels/micron): X={res_x:.6f}, Y={res_y:.6f}"
+        return entry
+    for entry in shape:
+        if "S" not in entry:
+            continue
+        start, size = _interval(entry, "S")
+        if start <= scene_id < start + size:
+            return entry
+    raise ValueError(f"No shape entry covers scene {scene_id}.")
+
+
+def _is_mosaic_entry(entry: Mapping[str, Tuple[int, int]]) -> bool:
+    if "M" not in entry:
+        return False
+    _, size = _interval(entry, "M")
+    return size > 0
+
+
+def _check_supported_dims(entry: Mapping[str, Tuple[int, int]], *, mosaic: bool) -> None:
+    for dim, interval in entry.items():
+        name = str(dim).upper()
+        if name in _IMAGE_DIMS:
+            continue
+        if name == "M":
+            if mosaic:
+                continue
+            _, m_size = _interval(entry, dim)
+            if m_size == 0:
+                # Empty tile range: nothing to assemble, treat as non-mosaic.
+                logger.debug("Ignoring empty M dimension.")
+                continue
+            raise ValueError(
+                "Shape entry carries an M (mosaic tile) dimension but was "
+                "dispatched as non-mosaic; refusing to guess."
+            )
+        _, size = _interval(entry, dim)
+        if name in _UNSUPPORTED_DIMS or name not in ("Y", "X"):
+            if size > 1:
+                raise ValueError(
+                    f"Unsupported dimension {name!r} with size {size}: only grayscale "
+                    "S/T/C/Z/Y/X data is supported (RGB/samples, views, rotations, "
+                    "illumination, and phases are rejected, not squeezed away)."
                 )
+            logger.debug("Ignoring singleton unsupported dimension %r.", name)
+
+
+def _axis_labels(returned_dims: Sequence) -> List[str]:
+    """Normalize read_image's returned dimension labels to plain letters."""
+    labels = []
+    for item in returned_dims:
+        if isinstance(item, (tuple, list)):
+            labels.append(str(item[0]).upper())
         else:
-            final_resolution = (res_x, res_y)
-            logger.debug("No Z resolution found, using 2D resolution")
-            logger.info(
-                f"Extracted resolution (pixels/micron): X={res_x:.6f}, Y={res_y:.6f}"
+            labels.append(str(item).upper())
+    return labels
+
+
+def _extract_yx_plane(array: np.ndarray, returned_dims: Sequence) -> np.ndarray:
+    """Extract the (Y, X) plane using documented dimension labels.
+
+    Singleton dimensions are indexed explicitly; any remaining non-singleton
+    non-spatial dimension means the read was under-constrained and raises.
+    """
+    array = np.asarray(array)
+    labels = _axis_labels(returned_dims)
+    if len(labels) != array.ndim:
+        raise ValueError(
+            f"Returned dimension labels {labels} do not match array shape {array.shape}."
+        )
+    if "Y" not in labels or "X" not in labels:
+        raise ValueError(f"Returned dimensions {labels} contain no Y/X image plane.")
+    index = []
+    for label, size in zip(labels, array.shape):
+        if label in ("Y", "X"):
+            index.append(slice(None))
+        elif size == 1:
+            index.append(0)
+        else:
+            raise ValueError(
+                f"Under-constrained CZI read: dimension {label!r} has size {size}. "
+                "Select explicit T/Z/C coordinates instead of guessing."
             )
-
-        return final_resolution
-
-
-def has_scenes(czi_dims: str) -> bool:
-    """Check if the CZI file has multiple scenes."""
-    return "S" in czi_dims
+    plane = array[tuple(index)]
+    if plane.ndim != 2:
+        raise ValueError(f"Expected a 2D image plane, got shape {plane.shape}.")
+    return np.ascontiguousarray(plane)
 
 
-def has_mosaics(czi_dims: str) -> bool:
-    """Check if the CZI file has mosaics."""
-    return "M" in czi_dims
+def _read_czi_plane(czi: CziFile, dims: str, scene_id: int, t: int, z: int, c: int) -> np.ndarray:
+    """Read one (Y, X) plane at explicit T/Z/C coordinates."""
+    kwargs: Dict[str, int] = {}
+    if "S" in dims:
+        kwargs["S"] = scene_id
+    if "T" in dims:
+        kwargs["T"] = t
+    if "Z" in dims:
+        kwargs["Z"] = z
+    if "C" in dims:
+        kwargs["C"] = c
+    array, returned_dims = czi.read_image(**kwargs)
+    return _extract_yx_plane(array, returned_dims)
 
 
-def has_stacks(czi_dims: str) -> bool:
-    """Check if the CZI file has stacks."""
-    return "Z" in czi_dims
+def read_czi_scene(czi: CziFile, scene_id: int) -> np.ndarray:
+    """Assemble one non-mosaic scene as a (T, Z, C, Y, X) array.
+
+    Every scene uses its own C/Z/T ranges with actual (possibly nonzero)
+    coordinate starts; values land at their true T/Z/C positions.
+    """
+    dims: str = czi.dims
+    entry = _shape_for_scene(czi.get_dims_shape(), scene_id, dims)
+    if _is_mosaic_entry(entry):
+        raise ValueError(f"Scene {scene_id} is a mosaic; use read_czi_mosaic_scene.")
+    _check_supported_dims(entry, mosaic=False)
+    t_start, n_t = _required_interval(entry, "T") if "T" in dims else (0, 1)
+    z_start, n_z = _required_interval(entry, "Z") if "Z" in dims else (0, 1)
+    c_start, n_c = _required_interval(entry, "C") if "C" in dims else (0, 1)
+
+    first = _read_czi_plane(czi, dims, scene_id, t_start, z_start, c_start)
+    out = np.empty((n_t, n_z, n_c) + first.shape, dtype=first.dtype)
+    out[0, 0, 0] = first
+    for ti, t in enumerate(range(t_start, t_start + n_t)):
+        for zi, z in enumerate(range(z_start, z_start + n_z)):
+            for ci, c in enumerate(range(c_start, c_start + n_c)):
+                if ti == 0 and zi == 0 and ci == 0:
+                    continue
+                plane = _read_czi_plane(czi, dims, scene_id, t, z, c)
+                if plane.shape != first.shape:
+                    raise ValueError(
+                        f"Inconsistent plane shape {plane.shape} at "
+                        f"T={t}/Z={z}/C={c}; expected {first.shape}."
+                    )
+                out[ti, zi, ci] = plane
+    logger.debug("Assembled scene %d with shape %s.", scene_id, out.shape)
+    return out
 
 
-def get_scene_data(czi: CziFile, entry_index: int) -> Tuple[np.ndarray, list]:
-    """Get the image data from the CZI file."""
-    image_data, dims = czi.read_image(S=entry_index)
-    return image_data, dims
+def _mosaic_plane(image: np.ndarray) -> np.ndarray:
+    """Reduce read_mosaic output ``(1, H, W)`` to a 2D plane."""
+    plane = np.asarray(image)
+    if plane.ndim == 3 and plane.shape[0] == 1:
+        plane = plane[0]
+    if plane.ndim != 2:
+        raise ValueError(f"Expected a 2D mosaic plane, got shape {plane.shape}.")
+    return np.ascontiguousarray(plane)
 
 
-def get_stack_data(czi: CziFile, scene_index: int) -> Tuple[np.ndarray, list]:
-    """Get the image data from the CZI file."""
-    n_planes = czi.get_dims_shape()[0]["Z"][-1]
-    n_channels = czi.get_dims_shape()[0]["C"][-1]
-    full_image_data = []
-    full_dims = []
-    for plane_index in range(n_planes):
-        channel_image_data = []
-        channel_dims = []
-        for channel_index in range(n_channels):
-            image_data, dims = czi.read_image(
-                S=scene_index, Z=plane_index, C=channel_index
-            )
-            channel_image_data.append(image_data)
-            channel_dims.append(dims)
-        full_image_data.append(channel_image_data)
-        full_dims.append(channel_dims)
-
-    return np.array(full_image_data), full_dims
-
-
-def get_mosaic_data(
-    czi: CziFile, entry_index: int, czi_dims: str, czi_shape: CziShape
+def read_czi_mosaic_scene(
+    czi: CziFile,
+    scene_id: int | None,
+    dims: str | None = None,
+    entry: Mapping[str, Tuple[int, int]] | None = None,
 ) -> np.ndarray:
-    """Get the mosaic image data from the CZI file."""
-    bboxes = czi.get_all_mosaic_scene_bounding_boxes()
-    channels = []
-    for channel in range(czi_shape[entry_index]["C"][-1]):
-        planes = []
-        if has_stacks(czi_dims):
-            for plane in range(czi_shape[entry_index]["Z"][-1]):
-                mosaic_data = czi.read_mosaic(
-                    region=tuple([bboxes[0].x, bboxes[0].y, bboxes[0].w, bboxes[0].h]),
-                    scale_factor=1,
-                    C=channel,
-                    Z=plane,
-                ).squeeze()
-                planes.append(mosaic_data)
-        else:
-            mosaic_data = czi.read_mosaic(
-                region=tuple([bboxes[0].x, bboxes[0].y, bboxes[0].w, bboxes[0].h]),
-                scale_factor=1,
-                C=channel,
-            ).squeeze()
-            planes.append(mosaic_data)
-        channels.append(planes)
-    img = np.array(channels)
-    if not has_stacks(czi_dims):
-        img = np.swapaxes(img, 0, 1)
-    return img
+    """Assemble one mosaic scene as a (T, Z, C, Y, X) array.
 
+    The bounding box of the actual scene is used (never scene zero's), and
+    all required plane coordinates including T are selected. Mosaics without
+    an S dimension use the whole-mosaic bounding box.
+    """
+    dims = czi.dims if dims is None else dims
+    if entry is None:
+        if scene_id is None:
+            raise ValueError("Mosaic scene requires a scene ID or shape entry.")
+        entry = _shape_for_scene(czi.get_dims_shape(), scene_id, dims)
+    _check_supported_dims(entry, mosaic=True)
 
-# TODO: Clean this up later
-def process_czi(czi_file: Path, export_params: ExportParams) -> None:
-    try:
-        czi = read_czi(czi_file)
-        logger.debug("CZI file loaded successfully")
-
-        resolution = get_resolution(czi.meta)
-        logger.info(f"Resolution extracted: {resolution}")
-
-        czi_dims = czi.dims
-
-        czi_shape: CziShape = czi.get_dims_shape()
-        if len(czi_shape) == 1:
-            logger.info(f"Dimensions of file: {czi_shape}")
-        else:
-            logger.info("Dimensions of file: ")
-            for n, entry in enumerate(czi_shape):
-                logger.info(f"Entry {n}: {entry}")
-
-        is_homogenous = True
-        if has_scenes(czi_dims):
-            logger.info("Detected multiple scenes")
-            if len(czi_shape) > 1 and len(czi_shape) != czi_shape[0]["S"][-1]:
-                logger.debug("Dimensions are not homogenous across scenes")
-                is_homogenous = False
-            elif len(czi_shape) == 1 and czi_shape[0]["S"][-1] > 1:
-                logger.debug("Dimensions are homogenous across scenes")
-            else:
-                logger.debug("Single scene file")
-        else:
-            logger.info("File does not contain multiple scenes")
-
-        if has_mosaics(czi_dims):
-            num_mosaics = sum(1 for entry in czi_shape if "M" in entry)
-            logger.info(
-                f"File contains mosaics ({num_mosaics} out of {len(czi_shape)} entries)"
+    constraints: Dict[str, int] = {}
+    if "S" in dims:
+        if scene_id is None:
+            raise ValueError("Mosaic file has scenes but no scene was selected.")
+        bboxes = czi.get_all_mosaic_scene_bounding_boxes()
+        if not isinstance(bboxes, Mapping):
+            raise ValueError(
+                f"Expected scene-keyed mosaic bounding boxes (dict), got {type(bboxes).__name__}."
             )
-        else:
-            logger.info("File does not contain mosaics")
+        if scene_id not in bboxes:
+            raise ValueError(
+                f"No mosaic bounding box for scene {scene_id}; available scenes: {sorted(bboxes)}."
+            )
+        bbox = bboxes[scene_id]
+        constraints["S"] = scene_id
+    else:
+        bbox = czi.get_mosaic_bounding_box()
+    region = (bbox.x, bbox.y, bbox.w, bbox.h)
 
-        if has_stacks(czi_dims):
-            logger.info("File contains stacks")
-        else:
-            logger.info("File does not contain stacks")
+    t_start, n_t = _required_interval(entry, "T") if "T" in dims else (0, 1)
+    z_start, n_z = _required_interval(entry, "Z") if "Z" in dims else (0, 1)
+    c_start, n_c = _required_interval(entry, "C") if "C" in dims else (0, 1)
 
-        if has_scenes(czi_dims) and is_homogenous:
-            entry_indexes = range(czi_shape[0]["S"][-1])
-        else:
-            entry_indexes = range(len(czi_shape))
-
-        for entry_index in entry_indexes:
-            if has_mosaics(czi_dims):
-                is_mosaic = czi_shape[entry_index]["M"][-1] > 0
-            else:
-                is_mosaic = False
-
-            if not is_mosaic:
-                logger.info(f"Processing entry {entry_index}")
-                if has_stacks(czi_dims):
-                    img, dims = get_stack_data(czi, entry_index)
+    first: np.ndarray | None = None
+    out: np.ndarray | None = None
+    for ti, t in enumerate(range(t_start, t_start + n_t)):
+        for zi, z in enumerate(range(z_start, z_start + n_z)):
+            for ci, c in enumerate(range(c_start, c_start + n_c)):
+                kwargs = dict(constraints)
+                if "T" in dims:
+                    kwargs["T"] = t
+                if "Z" in dims:
+                    kwargs["Z"] = z
+                if "C" in dims:
+                    kwargs["C"] = c
+                plane = _mosaic_plane(czi.read_mosaic(region=region, scale_factor=1, **kwargs))
+                if first is None:
+                    first = plane
+                    out = np.empty((n_t, n_z, n_c) + first.shape, dtype=first.dtype)
+                    assert out is not None
+                    out[ti, zi, ci] = plane
                 else:
-                    img, dims = get_scene_data(czi, entry_index)
-                logger.info(f"Extracted image data shape: {img.shape}")
-                logger.info(f"Extracted dimensions: {dims}")
-                img = img.squeeze()
-                logger.info(f"Squeezed image data shape: {img.shape}")
-                if len(img.shape) > 3:
-                    # logger.debug("Image has more than 3 dimensions, swapping channel and Z axes")
-                    if not has_stacks(czi_dims):
-                        img = np.swapaxes(img, 0, 1)
-                    logger.info(f"Swapped axes image data shape: {img.shape}")
-            else:
-                logger.info(f"Processing mosaic entry {entry_index}")
-                img = get_mosaic_data(czi, entry_index, czi_dims, czi_shape)
-                logger.info(f"Mosaic image data shape: {img.shape}")
-
-            export_params.output_dir.mkdir(parents=True, exist_ok=True)
-
-            output_path = (
-                export_params.output_dir / f"{Path(czi_file).stem}_{entry_index}.tif"
-            )
-            logger.info(f"Exporting to: {output_path}")
-
-            imwrite(
-                output_path,
-                img,
-                resolution=(resolution[0], resolution[1]),
-                resolutionunit=RESUNIT.MICROMETER,
-                imagej=True,
-                metadata={"spacing": resolution, "unit": "micron"},
-            )
-
-    except Exception as e:
-        logger.error(f"Error processing file {czi_file}: {e}")
-        raise
+                    assert out is not None and first is not None
+                    if plane.shape != first.shape:
+                        raise ValueError(
+                            f"Inconsistent mosaic plane shape {plane.shape}; "
+                            f"expected {first.shape}."
+                        )
+                    out[ti, zi, ci] = plane
+    assert out is not None
+    logger.debug("Assembled mosaic scene %s with shape %s.", scene_id, out.shape)
+    return out
 
 
-def process_lif(lif_path: Path, export_params: ExportParams) -> None:
-    """Process a single LIF file and extract resolution information."""
-    logger.info(f"Processing LIF file: {Path(lif_path).name}")
+def process_czi(czi_file: Pathlike, export_params: ExportParams) -> None:
+    """Convert one CZI file; every scene becomes its own TIFF."""
+    czi_path = Path(czi_file)
+    czi = CziFile(czi_path)
+    calibration = get_calibration(czi.meta)
+    dims: str = czi.dims
+    shape = czi.get_dims_shape()
+    logger.info("File dimensions: %s; shapes: %s", dims, shape)
 
+    for scene_id in _scene_ids(shape, dims):
+        entry = _shape_for_scene(shape, scene_id, dims)
+        if _is_mosaic_entry(entry):
+            logger.info("Processing mosaic scene %d.", scene_id)
+            img = read_czi_mosaic_scene(czi, scene_id, dims, entry)
+        else:
+            logger.info("Processing scene %d.", scene_id)
+            img = read_czi_scene(czi, scene_id)
+        logger.info("Assembled scene %d with shape %s.", scene_id, img.shape)
+        destination = resolve_within_root(
+            export_params.output_dir, f"{czi_path.stem}_{scene_id}.tif"
+        )
+        write_tiff(destination, img, "TZCYX", calibration, export_params)
+
+
+# ---------------------------------------------------------------------------
+# LIF handling
+# ---------------------------------------------------------------------------
+
+
+def _lif_scale_to_size(value: object) -> float | None:
+    """Convert a readlif per-axis scale (pixels per micrometer) to µm/px."""
+    if value is None:
+        return None
+    try:
+        number = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        logger.warning("Ignoring malformed LIF scale value %r.", value)
+        return None
+    if not np.isfinite(number) or number <= 0:
+        logger.warning("Ignoring non-positive or non-finite LIF scale %r.", value)
+        return None
+    return 1.0 / number
+
+
+def lif_calibration(scale: Sequence | None) -> Calibration:
+    """Convert a readlif 4-element scale tuple to physical calibration.
+
+    The tuple holds ``(scale_x, scale_y, scale_z, scale_t)`` where X/Y/Z are
+    pixels per micrometer and the time entry is frames per second. The time
+    scale is never placed into spatial spacing. Individual ``None`` entries
+    stay uncalibrated.
+    """
+    if scale is None:
+        logger.warning("No LIF calibration; leaving image uncalibrated.")
+        return Calibration()
+    try:
+        scale_x, scale_y, scale_z, _ = scale
+    except (TypeError, ValueError):
+        logger.warning("Ignoring malformed LIF scale %r.", scale)
+        return Calibration()
+    return Calibration(
+        pixel_size_x_um=_lif_scale_to_size(scale_x),
+        pixel_size_y_um=_lif_scale_to_size(scale_y),
+        z_step_um=_lif_scale_to_size(scale_z),
+    )
+
+
+def process_lif(lif_path: Pathlike, export_params: ExportParams) -> None:
+    """Convert one LIF file; every T/Z/C frame is exported exactly once."""
+    lif_path = Path(lif_path)
+    logger.info("Processing LIF file: %s", lif_path.name)
     lif_file = LifFile(lif_path)
 
-    for image in lif_file.get_iter_image():
-        logger.info(f"Processing image: {image.name}")
-
-        resolution = image.scale
-        if resolution is None:
-            logger.warning(
-                "No resolution found in metadata. Assuming 1 pixel per micron."
+    found = False
+    for index, image in enumerate(lif_file.get_iter_image()):
+        found = True
+        logger.info("Processing LIF image %d: %s", index, image.name)
+        if tuple(image.display_dims) != (1, 2):
+            raise ValueError(
+                f"LIF image {image.name!r} has atypical display dimensions "
+                f"{tuple(image.display_dims)}; only XY acquisitions are supported."
             )
-            resolution = (1, 1, 1)
-        else:
-            logger.info(f"Extracted resolution: {resolution}")
-
-        # Get image data
-        channels: int = image.channels
-        if channels == 1:
-            img_data = np.array(image.get_frame())
-        else:
-            channels_data = []
-            for ch in range(channels):
-                channels_data.append(image.get_frame(c=ch))
-            img_data = np.array(channels_data)
-        logger.info(f"Image data shape: {img_data.shape}")
-
-        # Export to TIF
-        export_params.output_dir.mkdir(parents=True, exist_ok=True)
-        output_path = (
-            export_params.output_dir / f"{Path(lif_path).stem}_{image.name}.tif"
+        n_mosaic = int(image.dims.m)
+        if n_mosaic != 1:
+            raise ValueError(
+                f"LIF image {image.name!r} is tiled ({n_mosaic} mosaic positions); "
+                "tile stitching is not supported. Aborting instead of silently "
+                "exporting an incomplete image."
+            )
+        n_x, n_y, n_z, n_t = (
+            int(image.dims.x),
+            int(image.dims.y),
+            int(image.dims.z),
+            int(image.dims.t),
         )
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        logger.info(f"Exporting to: {output_path}")
+        n_c = int(image.channels)
+        for name, size in (("x", n_x), ("y", n_y), ("z", n_z), ("t", n_t), ("channels", n_c)):
+            if size < 1:
+                raise ValueError(f"LIF image {image.name!r} has invalid {name} size {size}.")
+        calibration = lif_calibration(image.scale)
 
-        imwrite(
-            output_path,
-            img_data,
-            resolution=(resolution[0], resolution[1]),
-            resolutionunit=RESUNIT.MICROMETER,
-            imagej=True,
-            metadata={"spacing": resolution, "unit": "micron"},
-        )
+        first = np.asarray(image.get_frame(z=0, t=0, c=0))
+        if first.ndim != 2:
+            raise ValueError(
+                f"LIF image {image.name!r} returned a non-2D frame with shape "
+                f"{first.shape}; RGB or volumetric frames are not supported."
+            )
+        out = np.empty((n_t, n_z, n_c) + first.shape, dtype=first.dtype)
+        out[0, 0, 0] = first
+        for ti in range(n_t):
+            for zi in range(n_z):
+                for ci in range(n_c):
+                    if ti == 0 and zi == 0 and ci == 0:
+                        continue
+                    frame = np.asarray(image.get_frame(z=zi, t=ti, c=ci))
+                    if frame.shape != first.shape:
+                        raise ValueError(
+                            f"LIF image {image.name!r} has inconsistent frame shape "
+                            f"{frame.shape}; expected {first.shape}."
+                        )
+                    out[ti, zi, ci] = frame
+        logger.info("Assembled LIF image %r with shape %s.", image.name, out.shape)
+
+        safe_name = sanitize_filename_component(f"{lif_path.stem}_{index}_{image.name}")
+        destination = resolve_within_root(export_params.output_dir, safe_name + ".tif")
+        write_tiff(destination, out, "TZCYX", calibration, export_params)
+
+    if not found:
+        logger.warning("LIF file %s contains no images.", lif_path)
 
 
 def process_file(czi_file: Pathlike, export_params: ExportParams) -> None:
-    """Process a single CZI file and extract resolution information."""
-    logger.info(f"Processing CZI file: {Path(czi_file).name}")
-
-    if isinstance(czi_file, str):
-        czi_file = Path(czi_file)
-
-    file_extension = czi_file.suffix.lower()
-    if file_extension == ".czi":
-        process_czi(czi_file, export_params)
-    elif file_extension == ".lif":
-        process_lif(czi_file, export_params)
+    """Dispatch a single CZI/LIF file to its reader (suffix decides)."""
+    path = Path(czi_file) if not isinstance(czi_file, Path) else czi_file
+    logger.info("Processing file: %s", path.name)
+    suffix = path.suffix.lower()
+    if suffix == ".czi":
+        process_czi(path, export_params)
+    elif suffix == ".lif":
+        process_lif(path, export_params)
     else:
-        logger.error(f"Unsupported file format: {file_extension}")
-        raise ValueError(f"Unsupported file format: {file_extension}")
+        logger.error("Unsupported file format: %s", path.suffix)
+        raise ValueError(f"Unsupported file format: {path.suffix}")

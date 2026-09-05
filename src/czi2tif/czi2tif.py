@@ -1,150 +1,153 @@
-import click
+"""Command-line interface for czi2tif: convert CZI/LIF to calibrated TIFF."""
+
+from __future__ import annotations
+
+import logging
 from pathlib import Path
-from czi2tif.read import process_file
-from czi2tif.logging import setup_logging, configure_module_logger
+from typing import List, Tuple
+
+import click
+
 from czi2tif.export import ExportParams
+from czi2tif.logging import setup_logging
+from czi2tif.read import SUPPORTED_SUFFIXES, process_file
 
-general_config = {
-    "bit_depth": 16,
-    "verbose": False,
-    "quiet": False,
-    "log_file": None,
-    "output": None,
-}
+logger = logging.getLogger(__name__)
 
-# Set up module logger
-logger = configure_module_logger(__name__)
+
+def discover_files(directory: Path, recursive: bool) -> List[Path]:
+    """Find supported files in ``directory``.
+
+    Matching is case-insensitive (``.CZI`` works on case-sensitive
+    filesystems), only regular files are returned, and results are sorted by
+    path for deterministic processing order.
+    """
+    candidates = directory.rglob("*") if recursive else directory.iterdir()
+    files = [p for p in candidates if p.is_file() and p.suffix.lower() in SUPPORTED_SUFFIXES]
+    return sorted(files)
+
+
+def output_dir_for(source: Path, input_dir: Path, output_root: Path, recursive: bool) -> Path:
+    """Mirror the input tree for recursive runs, else write flat into root."""
+    if recursive:
+        return output_root / source.relative_to(input_dir).parent
+    return output_root
 
 
 @click.command()
-@click.argument("input", type=click.Path(exists=True, file_okay=True, dir_okay=True))
+@click.argument("input", type=click.Path(exists=True, path_type=Path))
 @click.option(
     "--output",
     "-o",
-    type=click.Path(),
-    help="Output directory",
-    default=general_config["output"],
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Output directory (default: ./tif next to the input).",
 )
 @click.option(
     "--recursive",
     "-r",
     is_flag=True,
-    help="Convert all czi files in the input directory",
+    default=False,
+    help="Convert files in subdirectories too (input must be a directory).",
 )
 @click.option(
     "--match",
     "-m",
     type=str,
-    help="Only convert files whose name contains this substring",
     default=None,
+    help="Only convert files whose name contains this substring (case-sensitive).",
 )
-@click.option(
-    "--verbose",
-    "-v",
-    is_flag=True,
-    help="Enable verbose logging",
-    default=general_config["verbose"],
-)
+@click.option("--verbose", "-v", is_flag=True, default=False, help="Enable debug logging.")
 @click.option(
     "--quiet",
     "-q",
     is_flag=True,
-    help="Disable all logging output",
-    default=general_config["quiet"],
+    default=False,
+    help="Suppress console logging (an explicit --log-file still receives logs).",
 )
 @click.option(
-    "--log-file", type=click.Path(), help="Path to log file (enables file logging)"
+    "--log-file",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Write logs to this file in addition to/instead of the console.",
 )
 @click.option(
     "--bit-depth",
     "-bd",
     type=click.Choice(["8", "16", "32"]),
-    help=f"Bit depth for the output TIF files (default: {general_config['bit_depth']})",
-    default=str(general_config["bit_depth"]),
+    default="16",
+    show_default=True,
+    help="Bit depth for output TIF files.",
 )
-def main(input, output, recursive, match, verbose, quiet, log_file, bit_depth):
-    """Convert CZI files to TIF format with scaling information."""
-
-    allowed_extensions = (".czi", ".lif")
-
-    # Validate mutually exclusive options
+@click.option(
+    "--overwrite",
+    is_flag=True,
+    default=False,
+    help="Allow replacing existing TIFF outputs (default: refuse).",
+)
+def main(input, output, recursive, match, verbose, quiet, log_file, bit_depth, overwrite):
+    """Convert CZI/LIF files to TIF format with scaling information."""
     if verbose and quiet:
-        click.echo(
-            "--verbose and --quiet options cannot be used together. Overriding --quiet."
-        )
+        click.echo("--verbose and --quiet cannot be used together. Overriding --quiet.")
         quiet = False
 
-    # Initialize logging
-    if quiet:
-        setup_logging(quiet=True)
-    else:
-        log_level = "DEBUG" if verbose else "INFO"
-        file_output = log_file is not None
-        setup_logging(
-            log_level=log_level,
-            log_file=Path(log_file) if log_file else None,
-            console_output=True,
-            file_output=file_output,
-            quiet=False,
-        )
-
-    logger.info("Starting czi2tif conversion")
-    logger.debug(
-        f"Input: {input}, Output: {output}, Recursive: {recursive}, Match: {match}"
+    setup_logging(
+        log_level="DEBUG" if verbose else "INFO",
+        log_file=Path(log_file) if log_file else None,
+        quiet=quiet,
     )
 
-    is_input_dir = Path(input).is_dir()
-    is_input_file = Path(input).is_file()
+    logger.info("Starting czi2tif conversion")
+    logger.debug("Input: %s, Output: %s, Recursive: %s, Match: %s", input, output, recursive, match)
 
-    if is_input_dir:
+    source = Path(input)
+    if source.is_file():
+        if source.suffix.lower() not in SUPPORTED_SUFFIXES:
+            raise click.BadParameter(
+                f"Input file must be one of {SUPPORTED_SUFFIXES}: {source}",
+                param_hint="INPUT",
+            )
         if output is None:
-            output = Path(input) / "tif"
-        logger.info(f"Processing directory: {input}")
-    elif is_input_file:
-        if not is_input_file or Path(input).suffix.lower() not in allowed_extensions:
-            logger.error(f"Input file must be a CZI or LIF file: {input}")
-            raise ValueError(f"Input file must be a CZI or LIF file: {input}")
+            output = source.parent / "tif"
+        jobs: List[Tuple[Path, Path]] = [(source, Path(output))]
+        if recursive or match:
+            logger.debug("Ignoring --recursive/--match for single-file input.")
+    elif source.is_dir():
         if output is None:
-            output = Path(input).parent / "tif"
-        logger.info(f"Processing file: {input}")
-
-    # if not output.exists():
-    #     output.mkdir(parents=True, exist_ok=True)
-
-    logger.info(f"Output directory: {output}")
-
-    export_params = ExportParams(output_dir=Path(output), bit_depth=int(bit_depth))
-
-    if is_input_dir:
-        files = []
-        for ext in allowed_extensions:
-            files.extend(Path(input).glob(f"**/*{ext}" if recursive else f"*{ext}"))
-        logger.info(f"Found {len(files)} files to process")
-
-        # TODO: extend this it matches proper regexes
+            output = source / "tif"
+        files = discover_files(source, recursive)
+        logger.info("Found %d supported files.", len(files))
         if match:
             files = [f for f in files if match in f.name]
-            logger.info(f"Filtered files: {files}")
+            logger.info("%d files match %r.", len(files), match)
+        if not files:
+            click.echo("No matching files found; nothing to convert.")
+            logger.info("czi2tif conversion completed (no files).")
+            return
+        output_root = Path(output)
+        jobs = [(f, output_dir_for(f, source, output_root, recursive)) for f in files]
+    else:  # pragma: no cover - click.Path(exists=True) guards this
+        raise click.ClickException(f"Input path does not exist: {source}")
 
-        for i, file in enumerate(files, 1):
-            logger.info(f"Converting {i}/{len(files)}: {file.name}")
-            logger.debug(f"Processing file: {file} -> {output}")
-            try:
-                process_file(file, export_params)
-                logger.debug(f"Successfully processed: {file.name}")
-            except Exception as e:
-                logger.error(f"Failed to process {file.name}: {e}")
-                if verbose:
-                    logger.exception("Full traceback:")
+    output_root = Path(output)
+    if output_root.exists() and not output_root.is_dir():
+        raise click.ClickException(f"Output {output_root} exists and is not a directory.")
 
-    elif is_input_file:
-        logger.info(f"Converting single file: {Path(input).name}")
+    logger.info("Output directory: %s", output_root)
+    failures: List[Tuple[Path, Exception]] = []
+    for position, (file, out_dir) in enumerate(jobs, 1):
+        logger.info("Converting %d/%d: %s", position, len(jobs), file.name)
+        params = ExportParams(output_dir=out_dir, bit_depth=int(bit_depth), overwrite=overwrite)
         try:
-            process_file(input, export_params)
-            logger.info("Conversion completed successfully")
-        except Exception as e:
-            logger.error(f"Failed to process {Path(input).name}: {e}")
+            process_file(file, params)
+            logger.debug("Successfully processed: %s", file.name)
+        except Exception as exc:
+            failures.append((file, exc))
+            logger.error("Failed to process %s: %s", file.name, exc)
             if verbose:
                 logger.exception("Full traceback:")
 
-    logger.info("czi2tif conversion completed")
+    if failures:
+        names = ", ".join(str(f) for f, _ in failures)
+        raise click.ClickException(f"{len(failures)} of {len(jobs)} conversion(s) failed: {names}.")
+    logger.info("czi2tif conversion completed: %d file(s) converted.", len(jobs))

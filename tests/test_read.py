@@ -1,409 +1,698 @@
-"""Tests for czi2tif.read module."""
+"""Tests for czi2tif.read: calibration, CZI scenes/dimensions, LIF frames."""
 
-import pytest
-from unittest.mock import patch, Mock
-from pathlib import Path
-import numpy as np
 import xml.etree.ElementTree as ET
+from collections import namedtuple
+from unittest.mock import patch
 
+import numpy as np
+import pytest
+from tifffile import TiffFile
+
+from czi2tif.export import Calibration, ExportParams
 from czi2tif.read import (
-    read_czi,
-    get_resolution,
-    has_scenes,
-    has_mosaics,
-    has_stacks,
-    get_scene_data,
-    get_stack_data,
-    get_mosaic_data,
+    get_calibration,
+    lif_calibration,
     process_czi,
-    process_lif,
     process_file,
+    process_lif,
+    read_czi_mosaic_scene,
+    read_czi_scene,
 )
-from czi2tif.export import ExportParams
+
+Y, X = 4, 6  # Unequal spatial lengths so transposes cannot pass accidentally.
 
 
-class TestReadModule:
-    """Tests for the read module functions."""
+def _plane(base, h=Y, w=X):
+    return (base + np.arange(h * w, dtype=np.uint16).reshape(h, w)).astype(np.uint16)
 
-    def test_read_module_imports(self):
-        """Test that the read module can be imported."""
-        from czi2tif import read
 
-        assert read is not None
+# ---------------------------------------------------------------------------
+# CZI fakes
+# ---------------------------------------------------------------------------
 
-    @patch("czi2tif.read.CziFile")
-    def test_read_czi_success(self, mock_czi_file):
-        """Test successful CZI file reading."""
-        mock_czi_obj = Mock()
-        mock_czi_file.return_value = mock_czi_obj
 
-        result = read_czi("test.czi")
+class FakeBBox:
+    def __init__(self, x, y, w, h):
+        self.x, self.y, self.w, self.h = x, y, w, h
 
-        mock_czi_file.assert_called_once_with("test.czi")
-        assert result == mock_czi_obj
 
-    @patch("czi2tif.read.CziFile")
-    def test_read_czi_failure(self, mock_czi_file):
-        """Test CZI file reading failure."""
-        mock_czi_file.side_effect = Exception("File not found")
+class FakeCzi:
+    """Deterministic stand-in for aicspylibczi.CziFile.
 
-        with pytest.raises(Exception):
-            read_czi("nonexistent.czi")
+    planes maps (scene, t, z, c) coordinates to 2D arrays. Mosaic planes maps
+    (scene, t, z, c) to 2D arrays; every read_mosaic call is recorded.
+    """
 
-    def test_get_resolution_with_xyz(self):
-        """Test resolution extraction with X, Y, Z coordinates."""
-        xml_content = """
-        <root>
-            <Distance Id="X">
-                <Value>1.0e-6</Value>
-            </Distance>
-            <Distance Id="Y">
-                <Value>1.0e-6</Value>
-            </Distance>
-            <Distance Id="Z">
-                <Value>2.0e-6</Value>
-            </Distance>
-        </root>
-        """
-        metadata = ET.fromstring(xml_content)
+    def __init__(
+        self, dims, shape, planes=None, mosaic=None, bboxes=None, whole_bbox=None, meta=None
+    ):
+        self._dims = dims
+        self._shape = shape
+        self._planes = planes or {}
+        self._mosaic = mosaic or {}
+        self._bboxes = bboxes
+        self._whole_bbox = whole_bbox
+        self.meta = meta if meta is not None else ET.fromstring("<root/>")
+        self.mosaic_calls = []
 
-        resolution = get_resolution(metadata)
+    @property
+    def dims(self):
+        return self._dims
 
-        assert len(resolution) == 3
-        assert resolution[0] == 1.0  # 1 / (1.0e-6 * 1e6) = 1.0
-        assert resolution[1] == 1.0
-        assert resolution[2] == 0.5  # 1 / (2.0e-6 * 1e6) = 0.5
+    def get_dims_shape(self):
+        return self._shape
 
-    def test_get_resolution_with_xy_only(self):
-        """Test resolution extraction with X, Y coordinates only."""
-        xml_content = """
-        <root>
-            <Distance Id="X">
-                <Value>1.0e-6</Value>
-            </Distance>
-            <Distance Id="Y">
-                <Value>1.0e-6</Value>
-            </Distance>
-        </root>
-        """
-        metadata = ET.fromstring(xml_content)
+    def read_image(self, **kwargs):
+        key = (kwargs.get("S", 0), kwargs.get("T", 0), kwargs.get("Z", 0), kwargs.get("C", 0))
+        plane = self._planes[key]
+        labels, sizes = [], []
+        for dim in ("S", "T", "C", "Z"):
+            if dim in self._dims:
+                labels.append((dim, 1))
+                sizes.append(1)
+        labels += [("Y", plane.shape[0]), ("X", plane.shape[1])]
+        return plane.reshape(sizes + [plane.shape[0], plane.shape[1]]), labels
 
-        resolution = get_resolution(metadata)
+    def read_mosaic(self, region=None, scale_factor=1, **kwargs):
+        self.mosaic_calls.append({"region": region, **kwargs})
+        key = (kwargs.get("S", 0), kwargs.get("T", 0), kwargs.get("Z", 0), kwargs.get("C", 0))
+        return self._mosaic[key][np.newaxis, :, :]
 
-        assert len(resolution) == 2
-        assert resolution[0] == 1.0
-        assert resolution[1] == 1.0
+    def get_all_mosaic_scene_bounding_boxes(self):
+        return self._bboxes
 
-    def test_get_resolution_no_metadata(self):
-        """Test resolution extraction when no metadata is present."""
-        xml_content = "<root></root>"
-        metadata = ET.fromstring(xml_content)
+    def get_mosaic_bounding_box(self):
+        return self._whole_bbox
 
-        resolution = get_resolution(metadata)
 
-        assert resolution == (1, 1, 1)
+def _czi_xml(x=None, y=None, z=None, ns=None):
+    def el(axis, value):
+        q = f"{{{ns}}}Distance" if ns else "Distance"
+        v = f"{{{ns}}}Value" if ns else "Value"
+        e = ET.Element(q, {"Id": axis})
+        c = ET.SubElement(e, v)
+        c.text = value
+        return e
 
-    def test_has_scenes(self):
-        """Test scene detection in CZI dimensions."""
-        assert has_scenes("STCZYX") is True
-        assert has_scenes("TCZYX") is False
+    root = ET.Element("root")
+    if x is not None:
+        root.append(el("X", x))
+    if y is not None:
+        root.append(el("Y", y))
+    if z is not None:
+        root.append(el("Z", z))
+    return root
 
-    def test_has_mosaics(self):
-        """Test mosaic detection in CZI dimensions."""
-        assert has_mosaics("MTCZYX") is True
-        assert has_mosaics("SMCZYX") is True
-        assert has_mosaics("TCZYX") is False
-        assert has_mosaics("SCTZYX") is False
 
-    def test_has_stacks(self):
-        """Test stack detection in CZI dimensions."""
-        assert has_stacks("TCZYX") is True
-        assert has_stacks("MCZYX") is True
-        assert has_stacks("TCYX") is False
-        assert has_stacks("MCYX") is False
+# ---------------------------------------------------------------------------
+# CZI calibration
+# ---------------------------------------------------------------------------
 
-    def test_get_scene_data(self):
-        """Test scene data extraction."""
-        mock_czi = Mock()
-        mock_data = np.array([[[1, 2, 3]]])
-        mock_dims = ["T", "C", "Y", "X"]
-        mock_czi.read_image.return_value = (mock_data, mock_dims)
 
-        data, dims = get_scene_data(mock_czi, 0)
+class TestCziCalibration:
+    def test_xyz_pixel_sizes(self):
+        cal = get_calibration(_czi_xml("1.0e-6", "1.0e-6", "2.0e-6"))
+        assert cal.pixel_size_x_um == pytest.approx(1.0)
+        assert cal.pixel_size_y_um == pytest.approx(1.0)
+        assert cal.z_step_um == pytest.approx(2.0)
 
-        mock_czi.read_image.assert_called_once_with(S=0)
-        assert np.array_equal(data, mock_data)
-        assert dims == mock_dims
+    def test_xy_only_leaves_z_unknown(self):
+        cal = get_calibration(_czi_xml("1.0e-6", "1.0e-6"))
+        assert (cal.pixel_size_x_um, cal.pixel_size_y_um) == (
+            pytest.approx(1.0),
+            pytest.approx(1.0),
+        )
+        assert cal.z_step_um is None
 
-    def test_get_stack_data(self):
-        """Test stack data extraction."""
-        mock_czi = Mock()
-        mock_czi.get_dims_shape.return_value = [{"Z": (0, 2), "C": (0, 2)}]
-        mock_czi.read_image.return_value = (
-            np.array([[[1, 2, 3]]]),
-            ["T", "C", "Y", "X"],
+    def test_no_metadata_leaves_all_unknown(self):
+        assert get_calibration(ET.fromstring("<root/>")) == Calibration()
+
+    def test_missing_x_keeps_y_and_z(self):
+        cal = get_calibration(_czi_xml(y="2.0e-6", z="4.0e-6"))
+        assert cal.pixel_size_x_um is None
+        assert cal.pixel_size_y_um == pytest.approx(2.0)
+        assert cal.z_step_um == pytest.approx(4.0)
+
+    @pytest.mark.parametrize("bad", ["", "   ", "not-a-number", None])
+    def test_blank_or_malformed_values_unknown(self, bad):
+        root = _czi_xml("1.0e-6", "1.0e-6")
+        extra = ET.SubElement(ET.SubElement(root, "Distance", {"Id": "Z"}), "Value")
+        extra.text = bad
+        cal = get_calibration(root)
+        assert cal.z_step_um is None
+        assert cal.pixel_size_x_um == pytest.approx(1.0)
+
+    @pytest.mark.parametrize("bad", ["0", "-1.0e-6", "1e400", "nan", "inf"])
+    def test_zero_negative_nonfinite_unknown(self, bad):
+        cal = get_calibration(_czi_xml(bad, "1.0e-6"))
+        assert cal.pixel_size_x_um is None
+        assert cal.pixel_size_y_um == pytest.approx(1.0)
+
+    def test_namespaced_lookup(self):
+        ns = "http://www.zeiss.com/whatever"
+        cal = get_calibration(_czi_xml("5.0e-7", "5.0e-7", ns=ns))
+        assert cal.pixel_size_x_um == pytest.approx(0.5)
+        assert cal.pixel_size_y_um == pytest.approx(0.5)
+
+
+class TestLifCalibration:
+    def test_xyz_reciprocals_time_ignored(self):
+        cal = lif_calibration((4.0, 2.0, 0.5, 30.0))
+        assert cal.pixel_size_x_um == pytest.approx(0.25)
+        assert cal.pixel_size_y_um == pytest.approx(0.5)
+        assert cal.z_step_um == pytest.approx(2.0)
+
+    def test_none_scale_unknown(self):
+        assert lif_calibration(None) == Calibration()
+
+    def test_partial_none_entries(self):
+        cal = lif_calibration((4.0, None, None, None))
+        assert cal.pixel_size_x_um == pytest.approx(0.25)
+        assert cal.pixel_size_y_um is None
+        assert cal.z_step_um is None
+
+    @pytest.mark.parametrize("bad", [0.0, -2.0, float("inf"), float("nan")])
+    def test_invalid_entries_unknown(self, bad):
+        cal = lif_calibration((bad, 2.0, 0.5, 1.0))
+        assert cal.pixel_size_x_um is None
+        assert cal.pixel_size_y_um == pytest.approx(0.5)
+
+    def test_malformed_scale_unknown(self):
+        assert lif_calibration((1.0, 2.0)) == Calibration()
+
+    def test_malformed_entries_unknown(self):
+        cal = lif_calibration(("oops", 2.0, 0.5, 1.0))
+        assert cal.pixel_size_x_um is None
+        assert cal.pixel_size_y_um == pytest.approx(0.5)
+
+    def test_non_iterable_scale_unknown(self):
+        assert lif_calibration(5.0) == Calibration()
+
+
+# ---------------------------------------------------------------------------
+# CZI scene assembly
+# ---------------------------------------------------------------------------
+
+
+def _sczt_planes(scenes, t_range, z_range, c_range):
+    planes = {}
+    for s in scenes:
+        for t in t_range:
+            for z in z_range:
+                for c in c_range:
+                    planes[(s, t, z, c)] = _plane(s * 10000 + t * 1000 + z * 100 + c * 10)
+    return planes
+
+
+class TestReadCziScene:
+    def test_single_scene_tzc_positions(self):
+        planes = _sczt_planes([0], range(2), range(3), range(2))
+        fake = FakeCzi("TCZYX", [{"T": (0, 2), "C": (0, 2), "Z": (0, 3)}], planes)
+        out = read_czi_scene(fake, 0)
+        assert out.shape == (2, 3, 2, Y, X)
+        assert np.array_equal(out[1, 2, 1], planes[(0, 1, 2, 1)])
+
+    def test_no_s_z_c_dimensions(self):
+        fake = FakeCzi("YX", [{}], {(0, 0, 0, 0): _plane(5)})
+        out = read_czi_scene(fake, 0)
+        assert out.shape == (1, 1, 1, Y, X)
+        assert np.array_equal(out[0, 0, 0], _plane(5))
+
+    def test_nonzero_starts_use_real_coordinates(self):
+        planes = _sczt_planes([1], range(1, 3), range(2, 4), range(2, 4))
+        fake = FakeCzi(
+            "STCZYX",
+            [{"S": (1, 2), "T": (1, 3), "C": (2, 4), "Z": (2, 4)}],
+            planes,
+        )
+        out = read_czi_scene(fake, 1)
+        assert out.shape == (2, 2, 2, Y, X)
+        assert np.array_equal(out[0, 0, 0], planes[(1, 1, 2, 2)])
+        assert np.array_equal(out[1, 1, 1], planes[(1, 2, 3, 3)])
+
+    def test_heterogeneous_scenes_use_own_ranges(self):
+        planes = {(0, 0, 0, 0): _plane(1), (0, 0, 1, 0): _plane(2), (2, 0, 0, 0): _plane(3)}
+        fake = FakeCzi(
+            "SCZYX",
+            [{"S": (0, 1), "C": (0, 1), "Z": (0, 2)}, {"S": (2, 3), "C": (0, 1), "Z": (0, 1)}],
+            planes,
+        )
+        assert read_czi_scene(fake, 0).shape == (1, 2, 1, Y, X)
+        assert read_czi_scene(fake, 2).shape == (1, 1, 1, Y, X)
+        with pytest.raises(ValueError, match="No shape entry covers scene 1"):
+            read_czi_scene(fake, 1)
+
+    def test_singleton_spatial_axes_survive(self):
+        planes = {(0, 0, 0, 0): _plane(9, h=1, w=X)}
+        fake = FakeCzi("YX", [{}], planes)
+        out = read_czi_scene(fake, 0)
+        assert out.shape == (1, 1, 1, 1, X)
+
+    def test_unsupported_view_rejected(self):
+        fake = FakeCzi("SVCZYX", [{"S": (0, 1), "V": (0, 2), "C": (0, 1), "Z": (0, 1)}], {})
+        with pytest.raises(ValueError, match="Unsupported dimension 'V'"):
+            read_czi_scene(fake, 0)
+
+    def test_empty_image_interval_rejected(self):
+        fake = FakeCzi("SCZYX", [{"S": (0, 1), "C": (0, 1), "Z": (0, 0)}], {})
+        with pytest.raises(ValueError, match="empty Z interval"):
+            read_czi_scene(fake, 0)
+
+    def test_rgb_samples_rejected(self):
+        fake = FakeCzi("SCZYX", [{"S": (0, 1), "C": (0, 1), "Z": (0, 1), "A": (0, 3)}], {})
+        with pytest.raises(ValueError, match="Unsupported dimension 'A'"):
+            read_czi_scene(fake, 0)
+
+
+class TestReadCziMosaic:
+    def _mosaic_fake(self):
+        mosaic = {}
+        for s in (0, 1):
+            for z in range(2):
+                mosaic[(s, 0, z, 0)] = _plane(s * 1000 + z * 100 + 7, h=5, w=8)
+        return FakeCzi(
+            "STCZYX",
+            [{"S": (0, 2), "T": (0, 1), "C": (0, 1), "Z": (0, 2), "M": (0, 4)}],
+            mosaic=mosaic,
+            bboxes={0: FakeBBox(0, 0, 8, 5), 1: FakeBBox(100, 200, 8, 5)},
         )
 
-        data, dims = get_stack_data(mock_czi, 0)
+    def test_each_scene_uses_own_bounding_box(self):
+        fake = self._mosaic_fake()
+        out0 = read_czi_mosaic_scene(fake, 0, fake.dims, fake.get_dims_shape()[0])
+        out1 = read_czi_mosaic_scene(fake, 1, fake.dims, fake.get_dims_shape()[0])
+        assert out0.shape == (1, 2, 1, 5, 8)
+        assert np.array_equal(out1[0, 1, 0], fake._mosaic[(1, 0, 1, 0)])
+        regions = [c["region"] for c in fake.mosaic_calls if c.get("S") == 1]
+        assert regions and all(r == (100, 200, 8, 5) for r in regions)
+        assert all(c.get("S") == 1 for c in fake.mosaic_calls[2:])
 
-        assert mock_czi.read_image.call_count == 4  # 2 Z planes * 2 channels
-        assert data.shape == (2, 2, 1, 1, 3)  # Z, C, T, C, Y, X
+    def test_unknown_scene_bbox_rejected(self):
+        fake = self._mosaic_fake()
+        with pytest.raises(ValueError, match="No mosaic bounding box for scene 5"):
+            read_czi_mosaic_scene(fake, 5, fake.dims, fake.get_dims_shape()[0])
 
-    def test_get_mosaic_data_no_stacks(self):
-        """Test mosaic data extraction without stacks."""
-        # Mock bounding box
-        mock_bbox = Mock()
-        mock_bbox.x = 0
-        mock_bbox.y = 0
-        mock_bbox.w = 100
-        mock_bbox.h = 100
+    def test_list_bboxes_rejected(self):
+        fake = self._mosaic_fake()
+        fake._bboxes = [FakeBBox(0, 0, 8, 5)]
+        with pytest.raises(ValueError, match="scene-keyed"):
+            read_czi_mosaic_scene(fake, 0, fake.dims, fake.get_dims_shape()[0])
 
-        mock_czi = Mock()
-        mock_czi.get_all_mosaic_scene_bounding_boxes.return_value = [mock_bbox]
-        mock_czi.read_mosaic.return_value = np.array([[[1, 2, 3]]])
-
-        czi_shape = [{"C": (0, 2)}]  # 2 channels
-        czi_dims = "MCYX"  # Mosaic, no Z stacks
-
-        data = get_mosaic_data(mock_czi, 0, czi_dims, czi_shape)
-
-        mock_czi.get_all_mosaic_scene_bounding_boxes.assert_called_once()
-        # Should be called twice for 2 channels
-        assert mock_czi.read_mosaic.call_count == 2
-        assert data.shape == (1, 2, 3)  # After axis swap: (planes, channels, data_dims)
-
-    def test_get_mosaic_data_with_stacks(self):
-        """Test mosaic data extraction with stacks."""
-        # Mock bounding box
-        mock_bbox = Mock()
-        mock_bbox.x = 0
-        mock_bbox.y = 0
-        mock_bbox.w = 100
-        mock_bbox.h = 100
-
-        mock_czi = Mock()
-        mock_czi.get_all_mosaic_scene_bounding_boxes.return_value = [mock_bbox]
-        mock_czi.read_mosaic.return_value = np.array([[[1, 2, 3]]])
-
-        czi_shape = [{"C": (0, 2), "Z": (0, 3)}]  # 2 channels, 3 Z planes
-        czi_dims = "MCZYX"  # Mosaic with Z stacks
-
-        data = get_mosaic_data(mock_czi, 0, czi_dims, czi_shape)
-
-        mock_czi.get_all_mosaic_scene_bounding_boxes.assert_called_once()
-        # Should be called 6 times (2 channels * 3 Z planes)
-        assert mock_czi.read_mosaic.call_count == 6
-        assert data.shape == (
-            2,
-            3,
-            3,
-        )  # No axis swap with stacks: (channels, planes, data_dims)
-
-    @patch("czi2tif.read.read_czi")
-    @patch("czi2tif.read.get_resolution")
-    @patch("czi2tif.read.imwrite")
-    def test_process_czi_single_scene(
-        self, mock_imwrite, mock_get_resolution, mock_read_czi
-    ):
-        """Test processing a single scene CZI file."""
-        mock_czi = Mock()
-        mock_czi.dims = "TCYX"  # No Z dimension to avoid stack processing
-        mock_czi.get_dims_shape.return_value = [{"S": (0, 1)}]
-        mock_czi.read_image.return_value = (
-            np.array([[[[1, 2, 3]]]]),
-            ["T", "C", "Y", "X"],
+    def test_mosaic_without_s_uses_whole_mosaic_box(self):
+        mosaic = {(0, 0, z, 0): _plane(z, h=5, w=8) for z in range(2)}
+        fake = FakeCzi(
+            "TCZYX",
+            [{"T": (0, 1), "C": (0, 1), "Z": (0, 2), "M": (0, 3)}],
+            mosaic=mosaic,
+            whole_bbox=FakeBBox(10, 20, 8, 5),
         )
-        mock_czi.meta = Mock()
+        out = read_czi_mosaic_scene(fake, None, fake.dims, fake.get_dims_shape()[0])
+        assert out.shape == (1, 2, 1, 5, 8)
+        assert all(c["region"] == (10, 20, 8, 5) for c in fake.mosaic_calls)
 
-        mock_read_czi.return_value = mock_czi
-        mock_get_resolution.return_value = (1.0, 1.0, 1.0)
 
-        export_params = ExportParams(output_dir=Path("/tmp/test"), bit_depth=16)
+class TestProcessCzi:
+    def test_homogeneous_multi_scene_writes_each_scene(self, tmp_path):
+        planes = _sczt_planes([0, 1, 2], range(1), range(2), range(1))
+        fake = FakeCzi(
+            "STCZYX",
+            [{"S": (0, 3), "T": (0, 1), "C": (0, 1), "Z": (0, 2)}],
+            planes,
+            meta=_czi_xml("1.0e-6", "2.0e-6", "3.0e-6"),
+        )
+        params = ExportParams(output_dir=tmp_path, bit_depth=16)
+        with patch("czi2tif.read.CziFile", return_value=fake):
+            process_czi(tmp_path / "sample.czi", params)
+        # One homogeneous shape dict reused for scenes 0..2 (never indexed).
+        for scene in (0, 1, 2):
+            path = tmp_path / f"sample_{scene}.tif"
+            assert path.exists()
+            with TiffFile(path) as tf:
+                # Singleton T/C series axes are squeezed by the writer, but the
+                # ImageJ slice count and Z spacing survive.
+                assert tf.series[0].axes == "ZYX"
+                assert tf.series[0].shape == (2, Y, X)
+                assert tf.imagej_metadata["slices"] == 2
+                assert tf.imagej_metadata["spacing"] == pytest.approx(3.0)
+                assert tf.pages[0].tags["XResolution"].value == (1, 1)
+                assert tf.pages[0].tags["YResolution"].value == (1, 2)
+                data = np.asarray(tf.asarray()).reshape(1, 2, 1, Y, X)
+                assert np.array_equal(data[0, 1, 0], planes[(scene, 0, 1, 0)])
 
-        process_czi(Path("test.czi"), export_params)
+    def test_scene_range_starting_at_one(self, tmp_path):
+        planes = _sczt_planes([1], range(1), range(1), range(1))
+        fake = FakeCzi("SCYX", [{"S": (1, 2), "C": (0, 1)}], planes)
+        params = ExportParams(output_dir=tmp_path, bit_depth=16)
+        with patch("czi2tif.read.CziFile", return_value=fake):
+            process_czi(tmp_path / "s.czi", params)
+        assert (tmp_path / "s_1.tif").exists()
 
-        mock_read_czi.assert_called_once()
-        mock_get_resolution.assert_called_once()
-        mock_imwrite.assert_called_once()
+    def test_mosaic_and_plain_scenes_share_pipeline(self, tmp_path):
+        mosaic = {(1, 0, 0, 0): _plane(42, h=5, w=8)}
+        planes = {(0, 0, 0, 0): _plane(1)}
+        fake = FakeCzi(
+            "STCZYX",
+            [
+                {"S": (0, 1), "T": (0, 1), "C": (0, 1), "Z": (0, 1)},
+                {"S": (1, 2), "T": (0, 1), "C": (0, 1), "Z": (0, 1), "M": (0, 2)},
+            ],
+            planes=planes,
+            mosaic=mosaic,
+            bboxes={1: FakeBBox(0, 0, 8, 5)},
+        )
+        params = ExportParams(output_dir=tmp_path, bit_depth=16)
+        with patch("czi2tif.read.CziFile", return_value=fake):
+            process_czi(tmp_path / "mix.czi", params)
+        assert (tmp_path / "mix_0.tif").exists()
+        assert (tmp_path / "mix_1.tif").exists()
+        with TiffFile(tmp_path / "mix_1.tif") as tf:
+            assert tf.series[0].axes == "YX"
+            assert tf.series[0].shape == (5, 8)
+            assert np.array_equal(
+                tf.asarray(),
+                _plane(42, h=5, w=8),
+            )
 
-    @patch("czi2tif.read.read_czi")
-    @patch("czi2tif.read.get_resolution")
-    @patch("czi2tif.read.imwrite")
-    def test_process_czi_with_mosaics_no_stacks(
-        self, mock_imwrite, mock_get_resolution, mock_read_czi
+
+# ---------------------------------------------------------------------------
+# LIF fakes and tests
+# ---------------------------------------------------------------------------
+
+LifDims = namedtuple("Dims", "x y z t m")
+
+
+class FakeLifImage:
+    def __init__(
+        self, name, nx, ny, nz, nt, channels, scale, base=0, display_dims=(1, 2), n_mosaic=1
     ):
-        """Test processing a CZI file with mosaics but no stacks."""
-        # Mock bounding box object
-        mock_bbox = Mock()
-        mock_bbox.x = 0
-        mock_bbox.y = 0
-        mock_bbox.w = 100
-        mock_bbox.h = 100
+        self.name = name
+        self.dims = LifDims(nx, ny, nz, nt, n_mosaic)
+        self.display_dims = display_dims
+        self.channels = channels
+        self.scale = scale
+        self._base = base
+        self.calls = []
 
-        mock_czi = Mock()
-        mock_czi.dims = "MCYX"  # M for mosaic, no Z for stacks
-        mock_czi.get_dims_shape.return_value = [{"S": (0, 1), "M": (0, 1), "C": (0, 2)}]
-        mock_czi.get_all_mosaic_scene_bounding_boxes.return_value = [mock_bbox]
-        mock_czi.read_mosaic.return_value = np.array([[[1, 2, 3]]])
-        mock_czi.meta = Mock()
+    def get_frame(self, z=0, t=0, c=0, m=0):
+        self.calls.append((z, t, c, m))
+        value = self._base + t * 1000 + z * 100 + c * 10
+        return _plane(value, h=self.dims.y, w=self.dims.x)
 
-        mock_read_czi.return_value = mock_czi
-        mock_get_resolution.return_value = (1.0, 1.0, 1.0)
 
-        export_params = ExportParams(output_dir=Path("/tmp/test"), bit_depth=16)
+class FakeLifFile:
+    def __init__(self, images):
+        self._images = images
 
-        process_czi(Path("test.czi"), export_params)
+    def get_iter_image(self):
+        return iter(self._images)
 
-        mock_read_czi.assert_called_once()
-        mock_get_resolution.assert_called_once()
-        mock_czi.get_all_mosaic_scene_bounding_boxes.assert_called_once()
-        # Should be called 2 times for 2 channels
-        assert mock_czi.read_mosaic.call_count == 2
-        mock_imwrite.assert_called_once()
 
-    @patch("czi2tif.read.read_czi")
-    @patch("czi2tif.read.get_resolution")
-    @patch("czi2tif.read.imwrite")
-    def test_process_czi_with_mosaics_and_stacks(
-        self, mock_imwrite, mock_get_resolution, mock_read_czi
-    ):
-        """Test processing a CZI file with both mosaics and stacks."""
-        # Mock bounding box object
-        mock_bbox = Mock()
-        mock_bbox.x = 0
-        mock_bbox.y = 0
-        mock_bbox.w = 100
-        mock_bbox.h = 100
+def _process_lif_tmp(images, tmp_path, **params_kwargs):
+    lif = FakeLifFile(images)
+    params = ExportParams(output_dir=tmp_path, bit_depth=16, **params_kwargs)
+    with patch("czi2tif.read.LifFile", return_value=lif):
+        process_lif(tmp_path / "sample.lif", params)
+    return lif
 
-        mock_czi = Mock()
-        mock_czi.dims = "MCZYX"  # M for mosaic, Z for stacks
-        mock_czi.get_dims_shape.return_value = [
-            {"S": (0, 1), "M": (0, 1), "C": (0, 2), "Z": (0, 3)}
-        ]
-        mock_czi.get_all_mosaic_scene_bounding_boxes.return_value = [mock_bbox]
-        mock_czi.read_mosaic.return_value = np.array([[[1, 2, 3]]])
-        mock_czi.meta = Mock()
 
-        mock_read_czi.return_value = mock_czi
-        mock_get_resolution.return_value = (1.0, 1.0, 1.0)
-
-        export_params = ExportParams(output_dir=Path("/tmp/test"), bit_depth=16)
-
-        process_czi(Path("test.czi"), export_params)
-
-        mock_read_czi.assert_called_once()
-        mock_get_resolution.assert_called_once()
-        mock_czi.get_all_mosaic_scene_bounding_boxes.assert_called_once()
-        # Should be called 6 times (2 channels * 3 Z planes)
-        assert mock_czi.read_mosaic.call_count == 6
-        mock_imwrite.assert_called_once()
-
-    @patch("czi2tif.read.read_czi")
-    @patch("czi2tif.read.get_resolution")
-    @patch("czi2tif.read.imwrite")
-    def test_process_czi_mixed_mosaic_and_non_mosaic(
-        self, mock_imwrite, mock_get_resolution, mock_read_czi
-    ):
-        """Test processing a CZI file with some mosaic and some non-mosaic entries."""
-        mock_czi = Mock()
-        mock_czi.dims = "SMCYX"  # S for scenes, M for mosaic
-        # First entry has no mosaic (M=0), second entry has mosaic (M=1)
-        mock_czi.get_dims_shape.return_value = [
-            {"S": (0, 1), "M": (0, 0), "C": (0, 1)},  # No mosaic
-            {"S": (1, 1), "M": (0, 1), "C": (0, 1)},  # Has mosaic
-        ]
-        mock_czi.read_image.return_value = (
-            np.array([[[[1, 2, 3]]]]),
-            ["T", "C", "Y", "X"],
+class TestProcessLif:
+    def test_all_tzc_frames_exported_once(self, tmp_path):
+        image = FakeLifImage("cells", X, Y, nz=2, nt=2, channels=2, scale=(4.0, 2.0, 0.5, 30.0))
+        _process_lif_tmp([image], tmp_path)
+        out = tmp_path / "sample_0_cells.tif"
+        assert out.exists()
+        with TiffFile(out) as tf:
+            data = tf.asarray()
+            assert data.shape == (2, 2, 2, Y, X)
+            assert np.array_equal(data[1, 1, 1], _plane(1000 + 100 + 10))
+            assert tf.pages[0].tags["XResolution"].value == (4, 1)
+            assert tf.pages[0].tags["YResolution"].value == (2, 1)
+            assert tf.imagej_metadata["spacing"] == 2.0
+        # Every supported frame requested exactly once.
+        assert sorted(image.calls) == sorted(
+            (z, t, c, 0) for t in range(2) for z in range(2) for c in range(2)
         )
 
-        # Mock bounding box for mosaic entry
-        mock_bbox = Mock()
-        mock_bbox.x = 0
-        mock_bbox.y = 0
-        mock_bbox.w = 100
-        mock_bbox.h = 100
-        mock_czi.get_all_mosaic_scene_bounding_boxes.return_value = [mock_bbox]
-        mock_czi.read_mosaic.return_value = np.array([[[1, 2, 3]]])
-        mock_czi.meta = Mock()
+    def test_single_channel_single_plane(self, tmp_path):
+        image = FakeLifImage("flat", 5, 7, nz=1, nt=1, channels=1, scale=None)
+        _process_lif_tmp([image], tmp_path)
+        with TiffFile(tmp_path / "sample_0_flat.tif") as tf:
+            # All-singleton T/Z/C collapses to plain 2D output.
+            assert tf.series[0].axes == "YX"
+            assert np.array_equal(tf.asarray(), _plane(0, h=7, w=5))
 
-        mock_read_czi.return_value = mock_czi
-        mock_get_resolution.return_value = (1.0, 1.0, 1.0)
+    def test_duplicate_names_disambiguated_by_index(self, tmp_path):
+        images = [FakeLifImage("same", X, Y, 1, 1, 1, scale=None, base=i * 50) for i in range(2)]
+        _process_lif_tmp(images, tmp_path)
+        assert (tmp_path / "sample_0_same.tif").exists()
+        assert (tmp_path / "sample_1_same.tif").exists()
 
-        export_params = ExportParams(output_dir=Path("/tmp/test"), bit_depth=16)
+    def test_traversal_name_sanitized(self, tmp_path):
+        image = FakeLifImage("../../evil", X, Y, 1, 1, 1, scale=None)
+        _process_lif_tmp([image], tmp_path)
+        produced = list(tmp_path.iterdir())
+        assert len(produced) == 1
+        # No path separators survive; the file lands inside the output root.
+        assert "/" not in produced[0].name and "\\" not in produced[0].name
+        assert produced[0].resolve().parent == tmp_path.resolve()
 
-        process_czi(Path("test.czi"), export_params)
+    def test_tiled_image_rejected(self, tmp_path):
+        image = FakeLifImage("tiled", X, Y, 1, 1, 1, scale=None, n_mosaic=4)
+        with patch("czi2tif.read.LifFile", return_value=FakeLifFile([image])):
+            with pytest.raises(ValueError, match="tiled"):
+                process_lif(tmp_path / "t.lif", ExportParams(output_dir=tmp_path, bit_depth=16))
+        assert list(tmp_path.iterdir()) == []
 
-        mock_read_czi.assert_called_once()
-        mock_get_resolution.assert_called_once()
-        # Should process both entries
-        assert mock_imwrite.call_count == 2
-        # read_image called for non-mosaic entry
-        mock_czi.read_image.assert_called()
-        # read_mosaic called for mosaic entry
-        mock_czi.read_mosaic.assert_called()
+    def test_atypical_display_dims_rejected(self, tmp_path):
+        image = FakeLifImage("weird", X, Y, 1, 1, 1, scale=None, display_dims=(1, 3))
+        with patch("czi2tif.read.LifFile", return_value=FakeLifFile([image])):
+            with pytest.raises(ValueError, match="display dimensions"):
+                process_lif(tmp_path / "t.lif", ExportParams(output_dir=tmp_path, bit_depth=16))
 
-    @patch("czi2tif.read.LifFile")
-    @patch("czi2tif.read.imwrite")
-    def test_process_lif(self, mock_imwrite, mock_lif_file):
-        """Test processing a LIF file."""
-        mock_image = Mock()
-        mock_image.name = "test_image"
-        mock_image.scale = (1.0, 1.0, 1.0)
-        mock_image.get_frame.return_value = np.array([[[1, 2, 3]]])
+    def test_partial_scales_leave_axes_unknown(self, tmp_path):
+        image = FakeLifImage("p", X, Y, 1, 1, 1, scale=(None, 2.0, None, None))
+        _process_lif_tmp([image], tmp_path)
+        with TiffFile(tmp_path / "sample_0_p.tif") as tf:
+            assert tf.pages[0].tags["XResolution"].value == (1, 1)
 
-        mock_lif_obj = Mock()
-        mock_lif_obj.get_iter_image.return_value = [mock_image]
-        mock_lif_file.return_value = mock_lif_obj
 
-        export_params = ExportParams(output_dir=Path("/tmp/test"), bit_depth=16)
+class TestProcessFile:
+    def test_dispatch_czi(self, tmp_path):
+        fake = FakeCzi("YX", [{}], {(0, 0, 0, 0): _plane(1)})
+        params = ExportParams(output_dir=tmp_path, bit_depth=16)
+        with patch("czi2tif.read.CziFile", return_value=fake):
+            process_file(tmp_path / "a.czi", params)
+        assert (tmp_path / "a_0.tif").exists()
 
-        process_lif(Path("test.lif"), export_params)
+    def test_dispatch_case_insensitive(self, tmp_path):
+        fake = FakeCzi("YX", [{}], {(0, 0, 0, 0): _plane(1)})
+        params = ExportParams(output_dir=tmp_path, bit_depth=16)
+        with patch("czi2tif.read.CziFile", return_value=fake):
+            process_file(str(tmp_path / "A.CZI"), params)
+        assert (tmp_path / "A_0.tif").exists()
 
-        mock_lif_file.assert_called_once_with(Path("test.lif"))
-        mock_imwrite.assert_called_once()
+    def test_dispatch_lif(self, tmp_path):
+        image = FakeLifImage("i", X, Y, 1, 1, 1, scale=None)
+        params = ExportParams(output_dir=tmp_path, bit_depth=16)
+        with patch("czi2tif.read.LifFile", return_value=FakeLifFile([image])):
+            process_file(tmp_path / "b.lif", params)
+        assert (tmp_path / "b_0_i.tif").exists()
 
-    @patch("czi2tif.read.LifFile")
-    @patch("czi2tif.read.imwrite")
-    def test_process_lif_no_resolution(self, mock_imwrite, mock_lif_file):
-        """Test processing a LIF file without resolution metadata."""
-        mock_image = Mock()
-        mock_image.name = "test_image"
-        mock_image.scale = None
-        mock_image.get_frame.return_value = np.array([[[1, 2, 3]]])
-
-        mock_lif_obj = Mock()
-        mock_lif_obj.get_iter_image.return_value = [mock_image]
-        mock_lif_file.return_value = mock_lif_obj
-
-        export_params = ExportParams(output_dir=Path("/tmp/test"), bit_depth=16)
-
-        process_lif(Path("test.lif"), export_params)
-
-        mock_lif_file.assert_called_once_with(Path("test.lif"))
-        mock_imwrite.assert_called_once()
-
-    @patch("czi2tif.read.process_czi")
-    def test_process_file_czi(self, mock_process_czi):
-        """Test processing a CZI file through process_file."""
-        export_params = ExportParams(output_dir=Path("/tmp/test"), bit_depth=16)
-
-        process_file("test.czi", export_params)
-
-        mock_process_czi.assert_called_once()
-
-    @patch("czi2tif.read.process_lif")
-    def test_process_file_lif(self, mock_process_lif):
-        """Test processing a LIF file through process_file."""
-        export_params = ExportParams(output_dir=Path("/tmp/test"), bit_depth=16)
-
-        process_file("test.lif", export_params)
-
-        mock_process_lif.assert_called_once()
-
-    def test_process_file_unsupported_format(self):
-        """Test processing an unsupported file format."""
-        export_params = ExportParams(output_dir=Path("/tmp/test"), bit_depth=16)
-
+    def test_unsupported_format(self, tmp_path):
+        params = ExportParams(output_dir=tmp_path, bit_depth=16)
         with pytest.raises(ValueError, match="Unsupported file format"):
-            process_file("test.txt", export_params)
+            process_file(tmp_path / "c.txt", params)
+
+
+class TestDimensionErrors:
+    def test_inverted_interval_rejected(self, tmp_path):
+        fake = FakeCzi("SCYX", [{"S": (2, 1), "C": (0, 1)}], {})
+        with patch("czi2tif.read.CziFile", return_value=fake):
+            with pytest.raises(ValueError, match="Invalid S interval"):
+                process_czi(tmp_path / "bad.czi", ExportParams(output_dir=tmp_path, bit_depth=16))
+
+    def test_multiple_shapes_without_s_dimension_rejected(self, tmp_path):
+        fake = FakeCzi("CYX", [{}, {}], {})
+        with patch("czi2tif.read.CziFile", return_value=fake):
+            with pytest.raises(ValueError, match="no S dimension"):
+                process_czi(tmp_path / "bad.czi", ExportParams(output_dir=tmp_path, bit_depth=16))
+
+    def test_s_dimension_without_intervals_rejected(self, tmp_path):
+        fake = FakeCzi("SCYX", [{"C": (0, 1)}], {})
+        with patch("czi2tif.read.CziFile", return_value=fake):
+            with pytest.raises(ValueError, match="no scene intervals"):
+                process_czi(tmp_path / "bad.czi", ExportParams(output_dir=tmp_path, bit_depth=16))
+
+    def test_under_constrained_read_rejected(self):
+        class WideCzi(FakeCzi):
+            def read_image(self, **kwargs):
+                return np.zeros((2, Y, X), dtype=np.uint16), [("Z", 2), ("Y", Y), ("X", X)]
+
+        fake = WideCzi("SCZYX", [{"S": (0, 1), "C": (0, 1), "Z": (0, 1)}], {})
+        with pytest.raises(ValueError, match="Under-constrained"):
+            read_czi_scene(fake, 0)
+
+    def test_mosaic_scene_via_plain_reader_rejected(self):
+        fake = FakeCzi(
+            "SMCZYX",
+            [{"S": (0, 1), "M": (0, 2), "C": (0, 1), "Z": (0, 1)}],
+            mosaic={(0, 0, 0, 0): _plane(1)},
+            bboxes={0: FakeBBox(0, 0, X, Y)},
+        )
+        with pytest.raises(ValueError, match="is a mosaic"):
+            read_czi_scene(fake, 0)
+
+    def test_mosaic_without_scene_or_entry_rejected(self):
+        fake = FakeCzi("MCYX", [{"M": (0, 1), "C": (0, 1)}], {})
+        with pytest.raises(ValueError, match="requires a scene ID"):
+            read_czi_mosaic_scene(fake, None)
+
+    def test_empty_lif_writes_nothing(self, tmp_path):
+        with patch("czi2tif.read.LifFile", return_value=FakeLifFile([])):
+            process_lif(tmp_path / "empty.lif", ExportParams(output_dir=tmp_path, bit_depth=16))
+        assert list(tmp_path.iterdir()) == []
+
+    def test_invalid_lif_dimensions_rejected(self, tmp_path):
+        image = FakeLifImage("bad", X, Y, 1, 1, 1, scale=None)
+        image.dims = LifDims(X, Y, 0, 1, 1)
+        with patch("czi2tif.read.LifFile", return_value=FakeLifFile([image])):
+            with pytest.raises(ValueError, match="invalid z size"):
+                process_lif(tmp_path / "b.lif", ExportParams(output_dir=tmp_path, bit_depth=16))
+
+    def test_non_2d_lif_frame_rejected(self, tmp_path):
+        image = FakeLifImage("rgb", X, Y, 1, 1, 1, scale=None)
+        image.get_frame = lambda z=0, t=0, c=0, m=0: np.zeros((Y, X, 3), dtype=np.uint8)
+        with patch("czi2tif.read.LifFile", return_value=FakeLifFile([image])):
+            with pytest.raises(ValueError, match="non-2D frame"):
+                process_lif(tmp_path / "b.lif", ExportParams(output_dir=tmp_path, bit_depth=16))
+
+    def test_inconsistent_lif_frames_rejected(self, tmp_path):
+        image = FakeLifImage("ragged", X, Y, 2, 1, 1, scale=None)
+        frames = {0: _plane(1), 1: _plane(2, h=Y + 1)}
+        image.get_frame = lambda z=0, t=0, c=0, m=0: frames[z]
+        with patch("czi2tif.read.LifFile", return_value=FakeLifFile([image])):
+            with pytest.raises(ValueError, match="inconsistent frame shape"):
+                process_lif(tmp_path / "b.lif", ExportParams(output_dir=tmp_path, bit_depth=16))
+
+    def test_inconsistent_czi_planes_rejected(self):
+        class RaggedCzi(FakeCzi):
+            def read_image(self, **kwargs):
+                z = kwargs.get("Z", 0)
+                h = Y if z == 0 else Y + 1
+                plane = _plane(z, h=h)
+                return plane.reshape(1, 1, h, X), [("C", 1), ("Z", 1), ("Y", h), ("X", X)]
+
+        fake = RaggedCzi("CZYX", [{"C": (0, 1), "Z": (0, 2)}], {})
+        with pytest.raises(ValueError, match="Inconsistent plane shape"):
+            read_czi_scene(fake, 0)
+
+    def test_bare_string_dimension_labels_accepted(self):
+        class StringLabelCzi(FakeCzi):
+            def read_image(self, **kwargs):
+                plane = _plane(3)
+                return plane.reshape(1, 1, Y, X), ["C", "Z", "Y", "X"]
+
+        fake = StringLabelCzi("CZYX", [{"C": (0, 1), "Z": (0, 1)}], {})
+        out = read_czi_scene(fake, 0)
+        assert out.shape == (1, 1, 1, Y, X)
+
+    def test_label_shape_mismatch_rejected(self):
+        class MismatchedCzi(FakeCzi):
+            def read_image(self, **kwargs):
+                return _plane(3), [("Y", Y)]
+
+        fake = MismatchedCzi("YX", [{}], {})
+        with pytest.raises(ValueError, match="do not match"):
+            read_czi_scene(fake, 0)
+
+    def test_missing_yx_labels_rejected(self):
+        class NoYXCCzi(FakeCzi):
+            def read_image(self, **kwargs):
+                return np.zeros((2, 2), dtype=np.uint16), [("C", 2), ("Z", 1)]
+
+        fake = NoYXCCzi("CZYX", [{"C": (0, 2), "Z": (0, 1)}], {})
+        with pytest.raises(ValueError, match="no Y/X image plane"):
+            read_czi_scene(fake, 0)
+
+    def test_homogeneous_scene_out_of_range_rejected(self):
+        fake = FakeCzi("SCYX", [{"S": (0, 2), "C": (0, 1)}], {})
+        with pytest.raises(ValueError, match="outside homogeneous scene range"):
+            read_czi_scene(fake, 5)
+
+    def test_entry_without_s_skipped_in_heterogeneous_lookup(self):
+        planes = {(2, 0, 0, 0): _plane(3)}
+        fake = FakeCzi(
+            "SCYX",
+            [{"C": (0, 1)}, {"S": (2, 3), "C": (0, 1)}],
+            planes,
+        )
+        out = read_czi_scene(fake, 2)
+        assert out.shape == (1, 1, 1, Y, X)
+
+    def test_empty_m_range_treated_as_non_mosaic(self):
+        fake = FakeCzi(
+            "SMCYX", [{"S": (0, 1), "M": (0, 0), "C": (0, 1)}], {(0, 0, 0, 0): _plane(4)}
+        )
+        out = read_czi_scene(fake, 0)
+        assert np.array_equal(out[0, 0, 0], _plane(4))
+
+    def test_singleton_unsupported_dimension_ignored(self):
+        fake = FakeCzi(
+            "SVCYX", [{"S": (0, 1), "V": (0, 1), "C": (0, 1)}], {(0, 0, 0, 0): _plane(4)}
+        )
+        out = read_czi_scene(fake, 0)
+        assert np.array_equal(out[0, 0, 0], _plane(4))
+
+    def test_dim_in_dims_string_but_missing_from_shape(self):
+        # Shape dict without T while dims declare T: single implicit plane.
+        planes = {(0, 0, 0, 0): _plane(6)}
+        fake = FakeCzi("STCYX", [{"S": (0, 1), "C": (0, 1)}], planes)
+        out = read_czi_scene(fake, 0)
+        assert np.array_equal(out[0, 0, 0], _plane(6))
+
+    def test_non_2d_mosaic_plane_rejected(self):
+        fake = FakeCzi(
+            "SCYX",
+            [{"S": (0, 1), "C": (0, 1), "M": (0, 1)}],
+            mosaic={(0, 0, 0, 0): _plane(1)},
+            bboxes={0: FakeBBox(0, 0, X, Y)},
+        )
+        fake.read_mosaic = lambda region=None, scale_factor=1, **k: np.zeros((2, 5, 8))
+        with pytest.raises(ValueError, match="2D mosaic plane"):
+            read_czi_mosaic_scene(fake, 0, fake.dims, fake.get_dims_shape()[0])
+
+    def test_inconsistent_mosaic_planes_rejected(self):
+        class RaggedMosaic(FakeCzi):
+            def read_mosaic(self, region=None, scale_factor=1, **kwargs):
+                z = kwargs.get("Z", 0)
+                w = 8 if z == 0 else 9
+                return _plane(z, h=5, w=w)[np.newaxis, :, :]
+
+        fake = RaggedMosaic(
+            "SCZYX",
+            [{"S": (0, 1), "C": (0, 1), "Z": (0, 2), "M": (0, 1)}],
+            bboxes={0: FakeBBox(0, 0, 8, 5)},
+        )
+        with pytest.raises(ValueError, match="Inconsistent mosaic plane"):
+            read_czi_mosaic_scene(fake, 0, fake.dims, fake.get_dims_shape()[0])
+
+    def test_mosaic_shape_lookup_without_explicit_entry(self):
+        mosaic = {(0, 0, 0, 0): _plane(11, h=5, w=8)}
+        fake = FakeCzi(
+            "SCYX",
+            [{"S": (0, 1), "C": (0, 1), "M": (0, 1)}],
+            mosaic=mosaic,
+            bboxes={0: FakeBBox(1, 2, 8, 5)},
+        )
+        out = read_czi_mosaic_scene(fake, 0)
+        assert out.shape == (1, 1, 1, 5, 8)
+        assert fake.mosaic_calls[0]["region"] == (1, 2, 8, 5)
+
+    def test_mosaic_scene_required_when_s_present(self):
+        fake = FakeCzi(
+            "SCYX",
+            [{"S": (0, 1), "C": (0, 1), "M": (0, 1)}],
+            bboxes={0: FakeBBox(0, 0, 8, 5)},
+        )
+        with pytest.raises(ValueError, match="no scene was selected"):
+            read_czi_mosaic_scene(fake, None, fake.dims, fake.get_dims_shape()[0])
