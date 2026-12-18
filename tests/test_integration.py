@@ -65,6 +65,16 @@ class FakeLifImage:
         return _plane(self._base + z * 100 + c * 10)
 
 
+class TrackingLifImage(FakeLifImage):
+    def __init__(self, name, base):
+        super().__init__(name, base)
+        self.frame_calls = 0
+
+    def get_frame(self, z=0, t=0, c=0, m=0):
+        self.frame_calls += 1
+        return super().get_frame(z=z, t=t, c=c, m=m)
+
+
 class FakeLifFile:
     def __init__(self, images):
         self._images = images
@@ -169,3 +179,81 @@ class TestPipelines:
         with patch("czi2tif.read.LifFile", side_effect=OSError("cannot open")):
             with pytest.raises(OSError, match="cannot open"):
                 process_file(src, ExportParams(output_dir=tmp_path / "o", bit_depth=16))
+
+    def test_cli_existing_output_fails_before_reading_czi(self, tmp_path):
+        src = tmp_path / "exp.czi"
+        src.touch()
+        out = tmp_path / "out"
+        out.mkdir()
+        sentinel = b"existing output"
+        (out / "exp_0.tif").write_bytes(sentinel)
+        reads = []
+
+        class TrackingCzi(FakeCzi):
+            def read_image(self, **kwargs):
+                reads.append(kwargs.get("S", 0))
+                return super().read_image(**kwargs)
+
+        with patch("czi2tif.read.CziFile", return_value=TrackingCzi()):
+            result = CliRunner().invoke(main, [str(src), "-o", str(out)])
+        assert result.exit_code != 0
+        assert "overwrite" in result.output.lower()
+        assert reads == []
+        assert (out / "exp_0.tif").read_bytes() == sentinel
+
+    def test_cli_skip_existing_resumes_partial_czi(self, tmp_path):
+        src = tmp_path / "exp.czi"
+        src.touch()
+        out = tmp_path / "out"
+        out.mkdir()
+        sentinel = b"existing scene zero"
+        (out / "exp_0.tif").write_bytes(sentinel)
+        reads = []
+
+        class TrackingCzi(FakeCzi):
+            def read_image(self, **kwargs):
+                reads.append(kwargs.get("S", 0))
+                return super().read_image(**kwargs)
+
+        with patch("czi2tif.read.CziFile", return_value=TrackingCzi()):
+            result = CliRunner().invoke(main, [str(src), "-o", str(out), "--skip-existing"])
+        assert result.exit_code == 0, result.output
+        assert reads and set(reads) == {1}
+        assert (out / "exp_0.tif").read_bytes() == sentinel
+        assert (out / "exp_1.tif").exists()
+
+    def test_cli_existing_output_fails_before_reading_lif(self, tmp_path):
+        src = tmp_path / "sample.lif"
+        src.touch()
+        out = tmp_path / "out"
+        out.mkdir()
+        sentinel = b"existing output"
+        (out / "sample_0_pos0.tif").write_bytes(sentinel)
+        first = TrackingLifImage("pos0", 0)
+        second = TrackingLifImage("pos1", 5000)
+
+        with patch("czi2tif.read.LifFile", return_value=FakeLifFile([first, second])):
+            result = CliRunner().invoke(main, [str(src), "-o", str(out)])
+        assert result.exit_code != 0
+        assert "overwrite" in result.output.lower()
+        assert first.frame_calls == 0
+        assert second.frame_calls == 0
+        assert (out / "sample_0_pos0.tif").read_bytes() == sentinel
+
+    def test_cli_skip_existing_resumes_partial_lif(self, tmp_path):
+        src = tmp_path / "sample.lif"
+        src.touch()
+        out = tmp_path / "out"
+        out.mkdir()
+        sentinel = b"existing lif image"
+        (out / "sample_0_pos0.tif").write_bytes(sentinel)
+        first = TrackingLifImage("pos0", 0)
+        second = TrackingLifImage("pos1", 5000)
+
+        with patch("czi2tif.read.LifFile", return_value=FakeLifFile([first, second])):
+            result = CliRunner().invoke(main, [str(src), "-o", str(out), "--skip-existing"])
+        assert result.exit_code == 0, result.output
+        assert first.frame_calls == 0
+        assert second.frame_calls > 0
+        assert (out / "sample_0_pos0.tif").read_bytes() == sentinel
+        assert (out / "sample_1_pos1.tif").exists()

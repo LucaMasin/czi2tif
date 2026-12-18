@@ -44,7 +44,15 @@ class FakeCzi:
     """
 
     def __init__(
-        self, dims, shape, planes=None, mosaic=None, bboxes=None, whole_bbox=None, meta=None
+        self,
+        dims,
+        shape,
+        planes=None,
+        mosaic=None,
+        bboxes=None,
+        whole_bbox=None,
+        meta=None,
+        is_mosaic_flag=None,
     ):
         self._dims = dims
         self._shape = shape
@@ -54,6 +62,8 @@ class FakeCzi:
         self._whole_bbox = whole_bbox
         self.meta = meta if meta is not None else ET.fromstring("<root/>")
         self.mosaic_calls = []
+        if is_mosaic_flag is not None:
+            self.is_mosaic = lambda: is_mosaic_flag
 
     @property
     def dims(self):
@@ -85,22 +95,23 @@ class FakeCzi:
         return self._whole_bbox
 
 
-def _czi_xml(x=None, y=None, z=None, ns=None):
-    def el(axis, value):
-        q = f"{{{ns}}}Distance" if ns else "Distance"
-        v = f"{{{ns}}}Value" if ns else "Value"
-        e = ET.Element(q, {"Id": axis})
-        c = ET.SubElement(e, v)
-        c.text = value
-        return e
+def _distance_element(axis, value, ns=None):
+    q = f"{{{ns}}}Distance" if ns else "Distance"
+    v = f"{{{ns}}}Value" if ns else "Value"
+    e = ET.Element(q, {"Id": axis})
+    c = ET.SubElement(e, v)
+    c.text = value
+    return e
 
+
+def _czi_xml(x=None, y=None, z=None, ns=None):
     root = ET.Element("root")
     if x is not None:
-        root.append(el("X", x))
+        root.append(_distance_element("X", x, ns=ns))
     if y is not None:
-        root.append(el("Y", y))
+        root.append(_distance_element("Y", y, ns=ns))
     if z is not None:
-        root.append(el("Z", z))
+        root.append(_distance_element("Z", z, ns=ns))
     return root
 
 
@@ -153,6 +164,29 @@ class TestCziCalibration:
         cal = get_calibration(_czi_xml("5.0e-7", "5.0e-7", ns=ns))
         assert cal.pixel_size_x_um == pytest.approx(0.5)
         assert cal.pixel_size_y_um == pytest.approx(0.5)
+
+    @pytest.mark.parametrize("ns", [None, "http://www.zeiss.com/czi"])
+    def test_scaling_items_ignores_decoy_distances(self, ns):
+        def tag(name):
+            return f"{{{ns}}}{name}" if ns else name
+
+        root = ET.Element(tag("ImageDocument"))
+        metadata = ET.SubElement(root, tag("Metadata"))
+        scaling = ET.SubElement(metadata, tag("Scaling"))
+        items = ET.SubElement(scaling, tag("Items"))
+        items.append(_distance_element("X", "1.0e-6", ns=ns))
+        items.append(_distance_element("Y", "2.0e-6", ns=ns))
+        # Decoys appear after the real calibration, so a whole-tree
+        # last-match-wins scan would let them override it.
+        scaling.append(_distance_element("X", "9.0e-6", ns=ns))
+        other = ET.SubElement(metadata, tag("Other"))
+        other.append(_distance_element("Y", "8.0e-6", ns=ns))
+        other.append(_distance_element("Z", "7.0e-6", ns=ns))
+
+        cal = get_calibration(root)
+        assert cal.pixel_size_x_um == pytest.approx(1.0)
+        assert cal.pixel_size_y_um == pytest.approx(2.0)
+        assert cal.z_step_um is None
 
 
 class TestLifCalibration:
@@ -407,6 +441,37 @@ class TestProcessCzi:
                 _plane(42, h=5, w=8),
             )
 
+    def test_single_tile_m_flag_false_uses_plain_reader(self, tmp_path):
+        planes = {(0, 0, 0, 0): _plane(7)}
+        fake = FakeCzi(
+            "SMCYX",
+            [{"S": (0, 1), "M": (0, 1), "C": (0, 1)}],
+            planes=planes,
+            is_mosaic_flag=False,
+        )
+        params = ExportParams(output_dir=tmp_path, bit_depth=16)
+        with patch("czi2tif.read.CziFile", return_value=fake):
+            process_czi(tmp_path / "tile.czi", params)
+        assert fake.mosaic_calls == []
+        with TiffFile(tmp_path / "tile_0.tif") as tf:
+            assert np.array_equal(tf.asarray(), _plane(7))
+
+    def test_single_tile_m_flag_true_uses_mosaic_reader(self, tmp_path):
+        mosaic = {(0, 0, 0, 0): _plane(9)}
+        fake = FakeCzi(
+            "MCYX",
+            [{"M": (0, 1), "C": (0, 1)}],
+            mosaic=mosaic,
+            whole_bbox=FakeBBox(0, 0, X, Y),
+            is_mosaic_flag=True,
+        )
+        params = ExportParams(output_dir=tmp_path, bit_depth=16)
+        with patch("czi2tif.read.CziFile", return_value=fake):
+            process_czi(tmp_path / "tile.czi", params)
+        assert fake.mosaic_calls
+        with TiffFile(tmp_path / "tile_0.tif") as tf:
+            assert np.array_equal(tf.asarray(), _plane(9))
+
 
 # ---------------------------------------------------------------------------
 # LIF fakes and tests
@@ -629,6 +694,16 @@ class TestDimensionErrors:
             bboxes={0: FakeBBox(0, 0, X, Y)},
         )
         with pytest.raises(ValueError, match="is a mosaic"):
+            read_czi_scene(fake, 0)
+
+    def test_multi_tile_m_with_non_mosaic_flag_rejected(self):
+        fake = FakeCzi(
+            "SMCYX",
+            [{"S": (0, 1), "M": (0, 2), "C": (0, 1)}],
+            {(0, 0, 0, 0): _plane(1)},
+            is_mosaic_flag=False,
+        )
+        with pytest.raises(ValueError, match="dispatched as non-mosaic"):
             read_czi_scene(fake, 0)
 
     def test_mosaic_without_scene_or_entry_rejected(self):

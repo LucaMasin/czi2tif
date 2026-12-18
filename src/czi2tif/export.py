@@ -13,7 +13,7 @@ import shutil
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional, Sequence, Tuple
+from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
 from tifffile import RESUNIT, imwrite
@@ -29,9 +29,14 @@ _BIT_DEPTH_TO_DTYPE = {
 # ImageJ hyperstack axis order used for all multi-dimensional output.
 CANONICAL_AXES = "TZCYX"
 # Non-image dimensions that may be dropped when (and only when) singleton.
-# S: scene already selected by the reader; M: mosaic tile already assembled;
-# A: samples-per-pixel of a single-sample (grayscale) image.
+# S: scene already selected by the reader or singleton RGB samples; M: mosaic
+# tile already assembled; A: samples-per-pixel of a single-sample image.
 _DROPPABLE_SINGLETON_DIMS = frozenset({"S", "M", "A"})
+# Explicit samples dimensions accepted for the RGB export path.
+_RGB_SAMPLE_LABELS = frozenset({"S", "A"})
+_RGB_SAMPLE_SIZES = (3, 4)
+_RGB_SOURCE_DTYPES = frozenset({np.dtype("uint8"), np.dtype("uint16"), np.dtype("float32")})
+_DEFAULT_GRAYSCALE_BIT_DEPTH = 16
 _IMAGEJ_UNIT = "micron"
 # ImageJ/Fiji reads X/Y physical calibration from the standard TIFF
 # resolution tags; with RESUNIT.MICROMETER the resolution values are pixels
@@ -49,18 +54,45 @@ _MAX_NAME_LENGTH = 120
 
 @dataclass
 class ExportParams:
-    """Validated settings for TIFF export."""
+    """Validated settings for TIFF export.
+
+    ``bit_depth`` ``None`` uses 16 bits for grayscale data and keeps the
+    source dtype for RGB data when it is uint8, uint16, or float32.
+    """
 
     output_dir: Path
-    bit_depth: int = 16
+    bit_depth: Optional[int] = None
     overwrite: bool = False
+    skip_existing: bool = False
 
     def __post_init__(self) -> None:
         self.output_dir = Path(self.output_dir)
-        if self.bit_depth not in SUPPORTED_BIT_DEPTHS:
+        if self.bit_depth is not None and self.bit_depth not in SUPPORTED_BIT_DEPTHS:
             raise ValueError(
-                f"Unsupported bit depth {self.bit_depth!r}: expected one of {SUPPORTED_BIT_DEPTHS}."
+                f"Unsupported bit depth {self.bit_depth!r}: "
+                f"expected one of {SUPPORTED_BIT_DEPTHS} or None."
             )
+        if self.overwrite and self.skip_existing:
+            raise ValueError("overwrite and skip_existing cannot both be enabled.")
+
+
+def prepare_destination(destination: Path, params: ExportParams) -> bool:
+    """Check a destination before any pixel data is read.
+
+    Returns True when the destination already exists and should be skipped.
+    Raises FileExistsError when it exists and may not be replaced.
+    """
+    if not destination.exists():
+        return False
+    if params.skip_existing:
+        logger.info("Skipping existing output %s.", destination)
+        return True
+    if params.overwrite:
+        return False
+    raise FileExistsError(
+        f"Refusing to overwrite existing output {destination}: pass overwrite=True "
+        "to allow replacement."
+    )
 
 
 @dataclass
@@ -110,8 +142,8 @@ def normalize_axes(array: np.ndarray, axes: Sequence[str] | str) -> Tuple[np.nda
 
     Returns:
         ``(normalized_array, normalized_axes)`` where ``normalized_axes`` is
-        either ``"YX"`` (plain 2D image) or ``"TZCYX"`` (hyperstack with
-        logical singleton dimensions retained).
+        ``"YX"`` or ``"TZCYX"`` for grayscale data, or ``"YXS"`` or
+        ``"TZCYXS"`` for RGB data with an explicit samples axis of size 3 or 4.
 
     Raises:
         ValueError: If axes are missing, inconsistent, ambiguous, or describe
@@ -129,22 +161,57 @@ def normalize_axes(array: np.ndarray, axes: Sequence[str] | str) -> Tuple[np.nda
         raise ValueError(f"Axes {''.join(labels)!r} do not contain both Y and X dimensions.")
 
     sizes = dict(zip(labels, array.shape))
+    keep: List[str] = []
+    sample_label: str | None = None
     for label, size in sizes.items():
         if label in ("T", "Z", "C", "Y", "X"):
+            keep.append(label)
+            continue
+        if label in _RGB_SAMPLE_LABELS:
+            if size == 1:
+                continue
+            if size not in _RGB_SAMPLE_SIZES:
+                raise ValueError(
+                    f"Unsupported dimension {label!r} with size {size}: "
+                    "RGB samples must have 3 or 4 elements."
+                )
+            if sample_label is not None:
+                raise ValueError(
+                    f"Multiple RGB samples dimensions ({sample_label!r}, {label!r}); "
+                    "only one explicit samples axis is supported."
+                )
+            sample_label = label
             continue
         if label in _DROPPABLE_SINGLETON_DIMS and size == 1:
             continue
         raise ValueError(
             f"Unsupported dimension {label!r} with size {size}: only T, Z, C, Y, X "
-            "grayscale data is supported. RGB/samples-per-pixel (A), views, "
-            "rotations, illumination, phases, and mosaic tiles (M) with more "
-            "than one element are rejected rather than squeezed away."
+            "grayscale data or explicit RGB samples (S or A of size 3 or 4) are "
+            "supported. Views, rotations, illumination, phases, and mosaic tiles "
+            "(M) with more than one element are rejected rather than squeezed away."
         )
 
     # Never guess channels from a trailing dimension of length 3 or 4: axes
     # are explicit, so no such heuristic exists here by construction.
     # Drop the explicitly understood singleton non-image dimensions.
-    keep = [label for label in labels if label in ("T", "Z", "C", "Y", "X")]
+    if sample_label is not None:
+        order_labels = keep + [sample_label]
+        array = array.transpose([labels.index(label) for label in order_labels])
+        labels = [label for label in order_labels]
+        if sample_label != "S":
+            labels[-1] = "S"
+        if not any(label in labels for label in ("T", "Z", "C")):
+            order = ["Y", "X", "S"]
+            array = np.moveaxis(array, [labels.index(a) for a in order], [0, 1, 2])
+            return np.ascontiguousarray(array), "YXS"
+        for missing in ("T", "Z", "C"):
+            if missing not in labels:
+                array = np.expand_dims(array, axis=0)
+                labels = [missing] + labels
+        order = ["T", "Z", "C", "Y", "X", "S"]
+        array = np.moveaxis(array, [labels.index(a) for a in order], range(6))
+        return np.ascontiguousarray(array), "TZCYXS"
+
     transpose = [labels.index(label) for label in keep]
     transpose += [i for i in range(array.ndim) if i not in transpose]
     array = np.ascontiguousarray(
@@ -164,6 +231,24 @@ def normalize_axes(array: np.ndarray, axes: Sequence[str] | str) -> Tuple[np.nda
     order = ["T", "Z", "C", "Y", "X"]
     array = np.moveaxis(array, [labels.index(a) for a in order], range(5))
     return np.ascontiguousarray(array), "TZCYX"
+
+
+def _is_rgb_axes(axes: str) -> bool:
+    return axes.endswith("S")
+
+
+def _prepare_export_dtype(array: np.ndarray, axes: str, bit_depth: Optional[int]) -> np.ndarray:
+    if bit_depth is not None:
+        return convert_dtype(array, bit_depth)
+    if _is_rgb_axes(axes):
+        if array.dtype not in _RGB_SOURCE_DTYPES:
+            raise ValueError(
+                f"Unsupported RGB source dtype {array.dtype}: without an explicit bit depth, "
+                "RGB output keeps the source dtype only for uint8, uint16, and float32. "
+                "Pass --bit-depth 8, 16, or 32 to convert."
+            )
+        return array
+    return convert_dtype(array, _DEFAULT_GRAYSCALE_BIT_DEPTH)
 
 
 def convert_dtype(array: np.ndarray, bit_depth: int) -> np.ndarray:
@@ -279,13 +364,14 @@ def _tiff_metadata(
             calibration.pixel_size_x_um,
             calibration.pixel_size_y_um,
         )
-    if axes == "TZCYX" and array.shape[1] > 1:
+    z_index = axes.find("Z")
+    if z_index != -1 and array.shape[z_index] > 1:
         if calibration.z_step_um is not None:
             metadata["spacing"] = calibration.z_step_um
         else:
             logger.warning(
                 "Unknown Z spacing for a %d-plane stack: omitting ImageJ spacing.",
-                array.shape[1],
+                array.shape[z_index],
             )
     return metadata, resolution, resolution_unit
 
@@ -332,7 +418,8 @@ def write_tiff(
         output_path: Destination ``.tif`` file. Must resolve inside
             ``params.output_dir``.
         array: Pixel data with dimensions described by ``axes``.
-        axes: Explicit axis labels, e.g. ``"TZCYX"`` or ``"YX"``.
+        axes: Explicit axis labels, e.g. ``"TZCYX"``, ``"YX"``, ``"YXS"``, or
+            ``"TZCYXS"``.
         calibration: Physical pixel sizes in micrometers (unknown = None).
         params: Export settings (bit depth, overwrite policy).
 
@@ -355,22 +442,25 @@ def write_tiff(
     if destination.suffix.lower() not in (".tif", ".tiff"):
         raise ValueError(f"Output path must have a .tif extension: {destination}.")
 
+    if prepare_destination(destination, params):
+        return destination
+
     normalized, normalized_axes = normalize_axes(np.asarray(array), axes)
-    converted = convert_dtype(normalized, params.bit_depth)
+    converted = _prepare_export_dtype(normalized, normalized_axes, params.bit_depth)
     metadata, resolution, resolution_unit = _tiff_metadata(normalized_axes, calibration, converted)
 
     root_resolved.mkdir(parents=True, exist_ok=True)
-    if not params.overwrite and destination.exists():
-        raise FileExistsError(
-            f"Refusing to overwrite existing output {destination}: pass overwrite=True "
-            "to allow replacement."
-        )
 
+    is_rgb = _is_rgb_axes(normalized_axes)
     write_kwargs: dict = {
-        "imagej": True,
-        "photometric": "minisblack",
+        # The ImageJ writer only supports RGB for uint8; wider RGB uses a
+        # standard photometric RGB TIFF with the same resolution tags.
+        "imagej": not (is_rgb and converted.dtype != np.dtype("uint8")),
+        "photometric": "rgb" if is_rgb else "minisblack",
         "metadata": metadata,
     }
+    if is_rgb:
+        write_kwargs["planarconfig"] = "contig"
     if resolution is not None:
         write_kwargs["resolution"] = resolution
         write_kwargs["resolutionunit"] = resolution_unit

@@ -31,6 +31,12 @@ class TestDiscovery:
         found = discover_files(tmp_path, recursive=False)
         assert sorted(p.name for p in found) == ["mixed.Lif", "upper.CZI"]
 
+    def test_finds_nd2_files(self, tmp_path):
+        _touch(tmp_path / "a.nd2")
+        _touch(tmp_path / "b.ND2")
+        found = discover_files(tmp_path, recursive=False)
+        assert sorted(p.name for p in found) == ["a.nd2", "b.ND2"]
+
     def test_directories_named_like_files_ignored(self, tmp_path):
         (tmp_path / "fake.czi").mkdir()
         _touch(tmp_path / "real.czi")
@@ -123,13 +129,65 @@ class TestCli:
     def test_recursive_preserves_relative_directories(self, tmp_path):
         _touch(tmp_path / "top.czi")
         _touch(tmp_path / "sub" / "a.czi")
-        _touch(tmp_path / "sub" / "a.lif")
+        _touch(tmp_path / "sub" / "b.lif")
         out = tmp_path / "out"
         with patch("czi2tif.czi2tif.process_file") as mock_process:
             result = CliRunner().invoke(main, [str(tmp_path), "--recursive", "-o", str(out)])
         assert result.exit_code == 0
         dirs = sorted(call.args[1].output_dir for call in mock_process.call_args_list)
         assert dirs == [out, out / "sub", out / "sub"]
+
+    def test_recursive_same_stem_in_different_directories_allowed(self, tmp_path):
+        _touch(tmp_path / "a.czi")
+        _touch(tmp_path / "sub" / "a.czi")
+        with patch("czi2tif.czi2tif.process_file") as mock_process:
+            result = CliRunner().invoke(main, [str(tmp_path), "--recursive"])
+        assert result.exit_code == 0, result.output
+        assert mock_process.call_count == 2
+
+    def test_flat_output_collision_same_stem_different_extension_rejected(self, tmp_path):
+        _touch(tmp_path / "a.czi")
+        _touch(tmp_path / "a.lif")
+        with patch("czi2tif.czi2tif.process_file") as mock_process:
+            result = CliRunner().invoke(main, [str(tmp_path)])
+        assert result.exit_code != 0
+        assert "collision" in result.output.lower()
+        assert "a.czi" in result.output
+        assert "a.lif" in result.output
+        mock_process.assert_not_called()
+
+    def test_flat_output_collision_case_variant_rejected(self, tmp_path):
+        _touch(tmp_path / "a.czi")
+        _touch(tmp_path / "A.CZI")
+        with patch("czi2tif.czi2tif.process_file") as mock_process:
+            result = CliRunner().invoke(main, [str(tmp_path)])
+        assert result.exit_code != 0
+        assert "collision" in result.output.lower()
+        mock_process.assert_not_called()
+
+    def test_flat_output_collision_aborts_before_converting_any(self, tmp_path):
+        _touch(tmp_path / "a.czi")
+        _touch(tmp_path / "a.lif")
+        _touch(tmp_path / "z.czi")
+        with patch("czi2tif.czi2tif.process_file") as mock_process:
+            result = CliRunner().invoke(main, [str(tmp_path)])
+        assert result.exit_code != 0
+        assert mock_process.call_count == 0
+
+    def test_skip_existing_and_overwrite_conflict(self, tmp_path):
+        target = _touch(tmp_path / "a.czi")
+        with patch("czi2tif.czi2tif.process_file") as mock_process:
+            result = CliRunner().invoke(main, [str(target), "--overwrite", "--skip-existing"])
+        assert result.exit_code != 0
+        assert "cannot be used together" in result.output.lower()
+        mock_process.assert_not_called()
+
+    def test_skip_existing_forwarded(self, tmp_path):
+        target = _touch(tmp_path / "a.czi")
+        with patch("czi2tif.czi2tif.process_file") as mock_process:
+            result = CliRunner().invoke(main, [str(target), "--skip-existing"])
+        assert result.exit_code == 0, result.output
+        assert mock_process.call_args[0][1].skip_existing is True
 
     def test_partial_batch_failure_still_processes_rest_and_fails(self, tmp_path):
         _touch(tmp_path / "a.czi")
@@ -194,6 +252,21 @@ class TestCli:
         assert params.output_dir == out
         assert params.bit_depth == 32
         assert params.overwrite is True
+
+    def test_default_bit_depth_forwarded_as_none(self, tmp_path):
+        target = _touch(tmp_path / "test.czi")
+        with patch("czi2tif.czi2tif.process_file") as mock_process:
+            result = CliRunner().invoke(main, [str(target)])
+        assert result.exit_code == 0, result.output
+        params = mock_process.call_args[0][1]
+        assert params.bit_depth is None
+
+    def test_single_nd2_file(self, tmp_path):
+        target = _touch(tmp_path / "test.nd2")
+        with patch("czi2tif.czi2tif.process_file") as mock_process:
+            result = CliRunner().invoke(main, [str(target)])
+        assert result.exit_code == 0, result.output
+        mock_process.assert_called_once()
 
     def test_existing_output_refused_without_overwrite(self, tmp_path):
         import numpy as np

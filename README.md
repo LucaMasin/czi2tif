@@ -1,16 +1,18 @@
 # czi2tif
 
-Convert CZI and LIF microscopy files to ImageJ-compatible TIFF with physical calibration.
+Convert CZI, LIF, and ND2 microscopy files to ImageJ-compatible TIFF with physical calibration.
 
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
 ## Features
 
-- Converts CZI and LIF files to TIFF with spatial calibration.
+- Converts CZI, LIF, and ND2 files to TIFF with spatial calibration.
 - Exports 8-bit, 16-bit, and 32-bit float output while preserving pixel values.
-- Handles multiple scenes, Z-stacks, channels, time series, and CZI mosaics.
-- Processes directories with recursive traversal and name filtering.
+- Supports RGB images from stereo microscope colour cameras, with BGR to RGB conversion for ND2 files.
+- Keeps source depth for RGB output by default and uses 16-bit default output for grayscale data.
+- Handles multiple scenes, positions, Z-stacks, channels, time series, and CZI mosaics.
+- Processes directories with recursive traversal, name filtering, collision checks, and resumable runs.
 - Writes logs to standard error or a file and refuses overwrites by default.
 
 ## Installation
@@ -28,6 +30,7 @@ Requires Python 3.11 or newer. See [installation](docs/installation.md) for uv s
 ```bash
 czi2tif image.czi
 czi2tif image.lif -o converted
+czi2tif image.nd2 -o converted
 czi2tif /path/to/data -r
 czi2tif /path/to/data --match sample -bd 32
 czi2tif /path/to/data -r -q --log-file conversion.log
@@ -37,15 +40,16 @@ czi2tif /path/to/data -r -q --log-file conversion.log
 
 | Option | Description |
 | --- | --- |
-| `INPUT` | CZI or LIF file or directory |
+| `INPUT` | CZI, LIF, or ND2 file or directory |
 | `-o, --output PATH` | Output directory. Defaults to a `tif` directory beside a file input or inside a directory input |
 | `-r, --recursive` | Convert files in subdirectories. The input must be a directory |
 | `-m, --match TEXT` | Convert only files whose name contains this case-sensitive substring |
 | `-v, --verbose` | Enable debug logging |
 | `-q, --quiet` | Suppress console logging. An explicit `--log-file` still receives logs |
 | `--log-file PATH` | Write logs to this file in addition to or instead of the console |
-| `-bd, --bit-depth [8\|16\|32]` | Output bit depth. Defaults to 16 |
-| `--overwrite` | Replace existing TIFF outputs. The default refuses to overwrite |
+| `-bd, --bit-depth [8\|16\|32]` | Output bit depth. Defaults to 16 for grayscale and source depth for RGB |
+| `--overwrite` | Replace existing TIFF outputs. The default refuses to overwrite. Cannot be used with `--skip-existing` |
+| `--skip-existing` | Skip outputs that already exist. Cannot be used with `--overwrite` |
 | `--help` | Show this message and exit |
 
 ## Documentation

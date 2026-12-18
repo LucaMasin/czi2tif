@@ -15,7 +15,7 @@ from __future__ import annotations
 import logging
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import Dict, List, Mapping, Sequence, Tuple
+from typing import Dict, Iterable, List, Mapping, Sequence, Tuple
 
 import numpy as np
 from aicspylibczi import CziFile
@@ -24,6 +24,7 @@ from readlif.reader import LifFile
 from czi2tif.export import (
     Calibration,
     ExportParams,
+    prepare_destination,
     resolve_within_root,
     sanitize_filename_component,
     write_tiff,
@@ -34,7 +35,7 @@ logger = logging.getLogger(__name__)
 Pathlike = str | Path
 # Dimension intervals as returned by CziFile.get_dims_shape().
 CziShape = List[Dict[str, Tuple[int, int]]]
-SUPPORTED_SUFFIXES = (".czi", ".lif")
+SUPPORTED_SUFFIXES = (".czi", ".lif", ".nd2")
 
 # Image dimensions carried through the TZCYX contract.
 _IMAGE_DIMS = ("S", "T", "C", "Z", "Y", "X")
@@ -146,10 +147,24 @@ def _local_name(tag: str) -> str:
     return tag.rpartition("}")[2]
 
 
-def _find_distance_values(meta: ET.Element) -> Dict[str, str | None]:
-    """Collect Distance Value texts keyed by Id, ignoring XML namespaces."""
+def _find_scaling_items(meta: ET.Element) -> ET.Element | None:
+    """Return the ``Metadata/Scaling/Items`` element, ignoring namespaces."""
+    for metadata in meta.iter():
+        if _local_name(metadata.tag) != "Metadata":
+            continue
+        scaling = next((child for child in metadata if _local_name(child.tag) == "Scaling"), None)
+        if scaling is None:
+            continue
+        items = next((child for child in scaling if _local_name(child.tag) == "Items"), None)
+        if items is not None:
+            return items
+    return None
+
+
+def _collect_distance_values(elements: Iterable[ET.Element]) -> Dict[str, str | None]:
+    """Collect Distance Value texts keyed by Id from ``elements``."""
     values: Dict[str, str | None] = {}
-    for element in meta.iter():
+    for element in elements:
         if _local_name(element.tag) != "Distance":
             continue
         axis_id = element.get("Id")
@@ -163,6 +178,21 @@ def _find_distance_values(meta: ET.Element) -> Dict[str, str | None]:
         # Later elements win; duplicates are not expected in CZI metadata.
         values[axis_id] = text
     return values
+
+
+def _find_distance_values(meta: ET.Element) -> Dict[str, str | None]:
+    """Collect calibration Distance values from ``Metadata/Scaling/Items``.
+
+    Only Distance elements directly inside ``Metadata/Scaling/Items`` are
+    authoritative; decoy Distance elements elsewhere in the metadata are
+    ignored. Legacy or minimal metadata without that container falls back to
+    scanning the whole tree.
+    """
+    items = _find_scaling_items(meta)
+    if items is not None:
+        return _collect_distance_values(items)
+    logger.debug("No Metadata/Scaling/Items container in CZI metadata; scanning metadata tree.")
+    return _collect_distance_values(meta.iter())
 
 
 def _pixel_size_um(text: str | None, axis: str) -> float | None:
@@ -274,6 +304,24 @@ def _is_mosaic_entry(entry: Mapping[str, Tuple[int, int]]) -> bool:
     return size > 0
 
 
+def _czi_mosaic_flag(czi: CziFile) -> bool | None:
+    """Return the reader's mosaic flag, or ``None`` when the reader lacks it."""
+    is_mosaic = getattr(czi, "is_mosaic", None)
+    if callable(is_mosaic):
+        return bool(is_mosaic())
+    if is_mosaic is not None:
+        return bool(is_mosaic)
+    return None
+
+
+def _is_mosaic_scene(czi: CziFile, entry: Mapping[str, Tuple[int, int]]) -> bool:
+    """Decide mosaic dispatch from the reader flag, falling back to the M shape."""
+    flag = _czi_mosaic_flag(czi)
+    if flag is not None:
+        return flag
+    return _is_mosaic_entry(entry)
+
+
 def _check_supported_dims(entry: Mapping[str, Tuple[int, int]], *, mosaic: bool) -> None:
     for dim, interval in entry.items():
         name = str(dim).upper()
@@ -283,9 +331,9 @@ def _check_supported_dims(entry: Mapping[str, Tuple[int, int]], *, mosaic: bool)
             if mosaic:
                 continue
             _, m_size = _interval(entry, dim)
-            if m_size == 0:
-                # Empty tile range: nothing to assemble, treat as non-mosaic.
-                logger.debug("Ignoring empty M dimension.")
+            if m_size <= 1:
+                # Empty tile range or a single tile: nothing to stitch.
+                logger.debug("Ignoring empty or single-tile M dimension.")
                 continue
             raise ValueError(
                 "Shape entry carries an M (mosaic tile) dimension but was "
@@ -367,7 +415,7 @@ def read_czi_scene(czi: CziFile, scene_id: int) -> np.ndarray:
     """
     dims: str = czi.dims
     entry = _shape_for_scene(czi.get_dims_shape(), scene_id, dims)
-    if _is_mosaic_entry(entry):
+    if _is_mosaic_scene(czi, entry):
         raise ValueError(f"Scene {scene_id} is a mosaic; use read_czi_mosaic_scene.")
     _check_supported_dims(entry, mosaic=False)
     t_start, n_t = _required_interval(entry, "T") if "T" in dims else (0, 1)
@@ -485,18 +533,28 @@ def process_czi(czi_file: Pathlike, export_params: ExportParams) -> None:
     shape = czi.get_dims_shape()
     logger.info("File dimensions: %s; shapes: %s", dims, shape)
 
-    for scene_id in _scene_ids(shape, dims):
+    planned = [
+        (
+            scene_id,
+            resolve_within_root(export_params.output_dir, f"{czi_path.stem}_{scene_id}.tif"),
+        )
+        for scene_id in _scene_ids(shape, dims)
+    ]
+    skipped: set[int] = set()
+    for scene_id, destination in planned:
+        if prepare_destination(destination, export_params):
+            skipped.add(scene_id)
+    for scene_id, destination in planned:
+        if scene_id in skipped:
+            continue
         entry = _shape_for_scene(shape, scene_id, dims)
-        if _is_mosaic_entry(entry):
+        if _is_mosaic_scene(czi, entry):
             logger.info("Processing mosaic scene %d.", scene_id)
             img = read_czi_mosaic_scene(czi, scene_id, dims, entry)
         else:
             logger.info("Processing scene %d.", scene_id)
             img = read_czi_scene(czi, scene_id)
         logger.info("Assembled scene %d with shape %s.", scene_id, img.shape)
-        destination = resolve_within_root(
-            export_params.output_dir, f"{czi_path.stem}_{scene_id}.tif"
-        )
         write_tiff(destination, img, "TZCYX", calibration, export_params)
 
 
@@ -575,9 +633,23 @@ def process_lif(lif_path: Pathlike, export_params: ExportParams) -> None:
     logger.info("Processing LIF file: %s", lif_path.name)
     lif_file = LifFile(lif_path)
 
-    found = False
-    for index, image in enumerate(lif_file.get_iter_image()):
-        found = True
+    images = list(lif_file.get_iter_image())
+    if not images:
+        logger.warning("LIF file %s contains no images.", lif_path)
+        return
+    planned = []
+    for index, image in enumerate(images):
+        safe_name = _lif_filename_component(lif_path.stem, index, image.name)
+        destination = resolve_within_root(export_params.output_dir, safe_name + ".tif")
+        planned.append((index, image, destination))
+    skipped: set[int] = set()
+    for index, _image, destination in planned:
+        if prepare_destination(destination, export_params):
+            skipped.add(index)
+
+    for index, image, destination in planned:
+        if index in skipped:
+            continue
         logger.info("Processing LIF image %d: %s", index, image.name)
         if tuple(image.display_dims) != (1, 2):
             raise ValueError(
@@ -625,17 +697,11 @@ def process_lif(lif_path: Pathlike, export_params: ExportParams) -> None:
                     planes.add((ti, zi, ci), frame)
         out = planes.result()
         logger.info("Assembled LIF image %r with shape %s.", image.name, out.shape)
-
-        safe_name = _lif_filename_component(lif_path.stem, index, image.name)
-        destination = resolve_within_root(export_params.output_dir, safe_name + ".tif")
         write_tiff(destination, out, "TZCYX", calibration, export_params)
-
-    if not found:
-        logger.warning("LIF file %s contains no images.", lif_path)
 
 
 def process_file(czi_file: Pathlike, export_params: ExportParams) -> None:
-    """Dispatch a single CZI/LIF file to its reader (suffix decides)."""
+    """Dispatch a single CZI/LIF/ND2 file to its reader (suffix decides)."""
     path = Path(czi_file) if not isinstance(czi_file, Path) else czi_file
     logger.info("Processing file: %s", path.name)
     suffix = path.suffix.lower()
@@ -643,6 +709,10 @@ def process_file(czi_file: Pathlike, export_params: ExportParams) -> None:
         process_czi(path, export_params)
     elif suffix == ".lif":
         process_lif(path, export_params)
+    elif suffix == ".nd2":
+        from czi2tif.nd2_reader import process_nd2
+
+        process_nd2(path, export_params)
     else:
         logger.error("Unsupported file format: %s", path.suffix)
         raise ValueError(f"Unsupported file format: {path.suffix}")

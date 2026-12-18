@@ -40,10 +40,13 @@ class TestExportParams:
     def test_supported_bit_depths(self, tmp_path, bit_depth):
         assert ExportParams(output_dir=tmp_path, bit_depth=bit_depth).bit_depth == bit_depth
 
-    @pytest.mark.parametrize("bit_depth", [0, 7, 24, 64, -16, "16", None])
+    @pytest.mark.parametrize("bit_depth", [0, 7, 24, 64, -16, "16"])
     def test_invalid_bit_depth_rejected(self, tmp_path, bit_depth):
         with pytest.raises(ValueError, match="bit depth"):
             ExportParams(output_dir=tmp_path, bit_depth=bit_depth)
+
+    def test_default_bit_depth_is_none(self, tmp_path):
+        assert ExportParams(output_dir=tmp_path).bit_depth is None
 
 
 class TestNormalizeAxes:
@@ -99,9 +102,40 @@ class TestNormalizeAxes:
         out, axes = normalize_axes(arr, "YX")
         assert out.shape == (9, 1)
 
-    def test_rgb_samples_rejected(self):
-        with pytest.raises(ValueError, match="Unsupported dimension 'A'"):
-            normalize_axes(np.zeros((3, 4, 5), dtype=np.uint8), "AYX")
+    def test_rgb_samples_accepted_when_explicit(self):
+        arr = np.arange(3 * 4 * 5, dtype=np.uint8).reshape(3, 4, 5)
+        out, axes = normalize_axes(arr, "AYX")
+        assert axes == "YXS"
+        assert out.shape == (4, 5, 3)
+        assert np.array_equal(out, np.moveaxis(arr, 0, -1))
+        out_s, axes_s = normalize_axes(out, "YXS")
+        assert axes_s == "YXS"
+        assert np.array_equal(out_s, out)
+        arr4 = np.zeros((4, 5, 4), dtype=np.uint8)
+        out4, axes4 = normalize_axes(arr4, "YXS")
+        assert axes4 == "YXS"
+        assert out4.shape == (4, 5, 4)
+
+    def test_rgb_stack_axes_ending_in_yxs(self):
+        arr = np.arange(2 * 3 * 4 * 5 * 3, dtype=np.uint16).reshape(2, 3, 4, 5, 3)
+        out, axes = normalize_axes(arr, "TZYXS")
+        assert axes == "TZCYXS"
+        assert out.shape == (2, 3, 1, 4, 5, 3)
+        reordered = arr.transpose(4, 3, 0, 2, 1)  # S, X, T, Y, Z
+        out2, axes2 = normalize_axes(reordered, "SXTYZ")
+        assert axes2 == "TZCYXS"
+        assert out2.shape == (2, 3, 1, 4, 5, 3)
+        assert np.array_equal(out2, out)
+
+    @pytest.mark.parametrize("label", ["S", "A"])
+    @pytest.mark.parametrize("size", [2, 5])
+    def test_rgb_samples_invalid_size_rejected(self, label, size):
+        with pytest.raises(ValueError, match=f"Unsupported dimension '{label}'"):
+            normalize_axes(np.zeros((size, 4, 5), dtype=np.uint8), f"{label}YX")
+
+    def test_multiple_samples_axes_rejected(self):
+        with pytest.raises(ValueError, match="Multiple RGB samples"):
+            normalize_axes(np.zeros((3, 4, 5, 3), dtype=np.uint8), "AYXS")
 
     def test_view_rotation_rejected(self):
         with pytest.raises(ValueError, match="Unsupported dimension 'V'"):
@@ -196,6 +230,92 @@ class TestWriteTiff:
         assert ij["channels"] == 2
         assert ij["slices"] == 3
         assert ij["frames"] == 2
+
+    def test_rgb_default_preserves_uint8_source(self, tmp_path):
+        params = ExportParams(output_dir=tmp_path)
+        arr = np.arange(4 * 5 * 3, dtype=np.uint8).reshape(4, 5, 3)
+        out = write_tiff(
+            tmp_path / "rgb.tif",
+            arr,
+            "YXS",
+            Calibration(pixel_size_x_um=0.5, pixel_size_y_um=0.25),
+            params,
+        )
+        with TiffFile(out) as tf:
+            assert tf.series[0].axes == "YXS"
+            assert tf.series[0].shape == (4, 5, 3)
+            assert np.array_equal(tf.asarray(), arr)
+            page = tf.pages[0]
+            assert tf.asarray().dtype == np.uint8
+            assert page.photometric == 2
+            assert page.samplesperpixel == 3
+            assert page.planarconfig == 1
+            assert page.tags["XResolution"].value == (2, 1)
+            assert page.tags["YResolution"].value == (4, 1)
+            assert int(page.tags["ResolutionUnit"].value) == 5
+            assert tf.imagej_metadata["unit"] == "micron"
+
+    @pytest.mark.parametrize("dtype", [np.uint16, np.float32])
+    def test_rgb_default_preserves_wider_source_dtype(self, tmp_path, dtype):
+        params = ExportParams(output_dir=tmp_path)
+        arr = np.arange(4 * 5 * 3, dtype=np.float32).reshape(4, 5, 3).astype(dtype)
+        out = write_tiff(
+            tmp_path / f"rgb_{dtype.__name__}.tif",
+            arr,
+            "YXS",
+            Calibration(pixel_size_x_um=0.5, pixel_size_y_um=0.5),
+            params,
+        )
+        data, axes, _, page = _read_back(out)
+        assert axes == "YXS"
+        assert data.dtype == dtype
+        assert np.array_equal(data, arr)
+        assert page.photometric == 2
+        assert page.samplesperpixel == 3
+        assert page.planarconfig == 1
+        assert page.tags["XResolution"].value == (2, 1)
+        assert int(page.tags["ResolutionUnit"].value) == 5
+
+    @pytest.mark.parametrize("dtype", [np.int16, np.int32, np.float64])
+    def test_rgb_default_unsupported_source_dtype_rejected(self, tmp_path, dtype):
+        params = ExportParams(output_dir=tmp_path)
+        arr = np.zeros((4, 5, 3), dtype=dtype)
+        with pytest.raises(ValueError, match="RGB source dtype"):
+            write_tiff(tmp_path / "rgb.tif", arr, "YXS", Calibration(), params)
+        assert list(tmp_path.iterdir()) == []
+
+    def test_rgb_explicit_bit_depth_applies_lossless_conversion(self, tmp_path):
+        arr = np.arange(4 * 5 * 3, dtype=np.uint8).reshape(4, 5, 3)
+        out = write_tiff(
+            tmp_path / "rgb16.tif",
+            arr,
+            "YXS",
+            Calibration(pixel_size_x_um=0.5, pixel_size_y_um=0.5),
+            ExportParams(output_dir=tmp_path, bit_depth=16),
+        )
+        data, axes, _, page = _read_back(out)
+        assert axes == "YXS"
+        assert data.dtype == np.uint16
+        assert np.array_equal(data, arr)
+        assert page.photometric == 2
+        assert page.samplesperpixel == 3
+        assert page.planarconfig == 1
+        assert page.tags["XResolution"].value == (2, 1)
+        assert int(page.tags["ResolutionUnit"].value) == 5
+
+    def test_default_bit_depth_grayscale_is_16(self, tmp_path):
+        arr = np.arange(3 * 4, dtype=np.uint8).reshape(3, 4)
+        out = write_tiff(
+            tmp_path / "gray.tif",
+            arr,
+            "YX",
+            Calibration(),
+            ExportParams(output_dir=tmp_path),
+        )
+        data, axes, _, _ = _read_back(out)
+        assert axes == "YX"
+        assert data.dtype == np.uint16
+        assert np.array_equal(data, arr)
 
     def test_distinct_anisotropic_calibration(self, tmp_path):
         params = ExportParams(output_dir=tmp_path, bit_depth=16)

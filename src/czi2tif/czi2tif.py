@@ -1,10 +1,10 @@
-"""Command-line interface for czi2tif: convert CZI/LIF to calibrated TIFF."""
+"""Command-line interface for czi2tif: convert CZI/LIF/ND2 to calibrated TIFF."""
 
 from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import List, Tuple
+from typing import Dict, List, Tuple
 
 import click
 
@@ -32,6 +32,20 @@ def output_dir_for(source: Path, input_dir: Path, output_root: Path, recursive: 
     if recursive:
         return output_root / source.relative_to(input_dir).parent
     return output_root
+
+
+def find_output_collisions(jobs: List[Tuple[Path, Path]]) -> List[List[Path]]:
+    """Group inputs whose outputs would share the same stem in one output directory.
+
+    Output names always start with the source stem, so stems that match
+    case-insensitively in the same output directory can collide across
+    extensions or letter case. Collisions are reported as groups of inputs.
+    """
+    groups: Dict[Tuple[Path, str], List[Path]] = {}
+    for source, out_dir in jobs:
+        key = (out_dir.resolve(), source.stem.casefold())
+        groups.setdefault(key, []).append(source)
+    return [sources for sources in groups.values() if len(sources) > 1]
 
 
 @click.command()
@@ -75,9 +89,8 @@ def output_dir_for(source: Path, input_dir: Path, output_root: Path, recursive: 
     "--bit-depth",
     "-bd",
     type=click.Choice(["8", "16", "32"]),
-    default="16",
-    show_default=True,
-    help="Bit depth for output TIF files.",
+    default=None,
+    help="Bit depth for output TIF files. Defaults to 16 for grayscale and source depth for RGB.",
 )
 @click.option(
     "--overwrite",
@@ -85,8 +98,28 @@ def output_dir_for(source: Path, input_dir: Path, output_root: Path, recursive: 
     default=False,
     help="Allow replacing existing TIFF outputs (default: refuse).",
 )
-def main(input, output, recursive, match, verbose, quiet, log_file, bit_depth, overwrite):
-    """Convert CZI/LIF files to TIF format with scaling information."""
+@click.option(
+    "--skip-existing",
+    is_flag=True,
+    default=False,
+    help="Skip outputs that already exist instead of failing (not with --overwrite).",
+)
+def main(
+    input,
+    output,
+    recursive,
+    match,
+    verbose,
+    quiet,
+    log_file,
+    bit_depth,
+    overwrite,
+    skip_existing,
+):
+    """Convert CZI/LIF/ND2 files to TIF format with scaling information."""
+    if overwrite and skip_existing:
+        raise click.UsageError("--overwrite and --skip-existing cannot be used together.")
+
     if verbose and quiet:
         click.echo("--verbose and --quiet cannot be used together. Overriding --quiet.")
         quiet = False
@@ -133,11 +166,25 @@ def main(input, output, recursive, match, verbose, quiet, log_file, bit_depth, o
     if output_root.exists() and not output_root.is_dir():
         raise click.ClickException(f"Output {output_root} exists and is not a directory.")
 
+    collisions = find_output_collisions(jobs)
+    if collisions:
+        details = "; ".join(", ".join(str(source) for source in group) for group in collisions)
+        raise click.ClickException(
+            f"Planned output collision: {details}. Inputs in the same output directory "
+            "with the same case-insensitive stem would overwrite each other. "
+            "Rename the inputs or split the batch into separate runs."
+        )
+
     logger.info("Output directory: %s", output_root)
     failures: List[Tuple[Path, Exception]] = []
     for position, (file, out_dir) in enumerate(jobs, 1):
         logger.info("Converting %d/%d: %s", position, len(jobs), file.name)
-        params = ExportParams(output_dir=out_dir, bit_depth=int(bit_depth), overwrite=overwrite)
+        params = ExportParams(
+            output_dir=out_dir,
+            bit_depth=int(bit_depth) if bit_depth is not None else None,
+            overwrite=overwrite,
+            skip_existing=skip_existing,
+        )
         try:
             process_file(file, params)
             logger.debug("Successfully processed: %s", file.name)
