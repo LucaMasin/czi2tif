@@ -263,6 +263,25 @@ class TestReadCziScene:
         with pytest.raises(ValueError, match="Unsupported dimension 'A'"):
             read_czi_scene(fake, 0)
 
+    def test_mixed_plane_dtypes_promoted_losslessly(self):
+        low = np.array([[1, 255], [0, 7]], dtype=np.uint8)
+        high = np.array([[300, 65535], [2, 42]], dtype=np.uint16)
+        planes = {(0, 0, 0, 0): low, (0, 0, 1, 0): high}
+        fake = FakeCzi("CZYX", [{"C": (0, 1), "Z": (0, 2)}], planes)
+        out = read_czi_scene(fake, 0)
+        assert out.dtype == np.dtype(np.uint16)
+        assert np.array_equal(out[0, 0, 0], low)
+        assert np.array_equal(out[0, 1, 0], high)
+
+    def test_mixed_dtypes_without_lossless_common_type_rejected(self):
+        planes = {
+            (0, 0, 0, 0): np.array([[1, 2]], dtype=np.int64),
+            (0, 0, 1, 0): np.array([[3, 4]], dtype=np.uint64),
+        }
+        fake = FakeCzi("CZYX", [{"C": (0, 1), "Z": (0, 2)}], planes)
+        with pytest.raises(ValueError, match="lossless common dtype"):
+            read_czi_scene(fake, 0)
+
 
 class TestReadCziMosaic:
     def _mosaic_fake(self):
@@ -309,6 +328,21 @@ class TestReadCziMosaic:
         out = read_czi_mosaic_scene(fake, None, fake.dims, fake.get_dims_shape()[0])
         assert out.shape == (1, 2, 1, 5, 8)
         assert all(c["region"] == (10, 20, 8, 5) for c in fake.mosaic_calls)
+
+    def test_mixed_mosaic_plane_dtypes_promoted_losslessly(self):
+        low = np.array([[1, 255], [0, 7]], dtype=np.uint8)
+        high = np.array([[300, 65535], [2, 42]], dtype=np.uint16)
+        mosaic = {(0, 0, 0, 0): low, (0, 0, 1, 0): high}
+        fake = FakeCzi(
+            "CZYX",
+            [{"C": (0, 1), "Z": (0, 2), "M": (0, 1)}],
+            mosaic=mosaic,
+            whole_bbox=FakeBBox(0, 0, 2, 2),
+        )
+        out = read_czi_mosaic_scene(fake, None, fake.dims, fake.get_dims_shape()[0])
+        assert out.dtype == np.dtype(np.uint16)
+        assert np.array_equal(out[0, 0, 0], low)
+        assert np.array_equal(out[0, 1, 0], high)
 
 
 class TestProcessCzi:
@@ -474,6 +508,61 @@ class TestProcessLif:
         _process_lif_tmp([image], tmp_path)
         with TiffFile(tmp_path / "sample_0_p.tif") as tf:
             assert tf.pages[0].tags["XResolution"].value == (1, 1)
+
+    def test_mixed_frame_dtypes_promoted_without_corruption(self, tmp_path):
+        image = FakeLifImage("mixed", 2, 2, nz=2, nt=1, channels=1, scale=None)
+        frames = {
+            0: np.array([[1, 2], [3, 4]], dtype=np.uint8),
+            1: np.array([[300, 400], [500, 60000]], dtype=np.uint16),
+        }
+        image.get_frame = lambda z=0, t=0, c=0, m=0: frames[z]
+        _process_lif_tmp([image], tmp_path)
+        with TiffFile(tmp_path / "sample_0_mixed.tif") as tf:
+            data = np.asarray(tf.asarray()).reshape(1, 2, 1, 2, 2)
+            assert data.dtype == np.dtype(np.uint16)
+            assert np.array_equal(data[0, 0, 0], frames[0])
+            assert np.array_equal(data[0, 1, 0], frames[1])
+
+    def test_mixed_dtypes_without_lossless_common_type_rejected(self, tmp_path):
+        image = FakeLifImage("mixed", 2, 2, nz=2, nt=1, channels=1, scale=None)
+        frames = {
+            0: np.array([[1, 2], [3, 4]], dtype=np.int64),
+            1: np.array([[5, 6], [7, 8]], dtype=np.uint64),
+        }
+        image.get_frame = lambda z=0, t=0, c=0, m=0: frames[z]
+        with patch("czi2tif.read.LifFile", return_value=FakeLifFile([image])):
+            with pytest.raises(ValueError, match="lossless common dtype"):
+                process_lif(
+                    tmp_path / "sample.lif", ExportParams(output_dir=tmp_path, bit_depth=16)
+                )
+        assert list(tmp_path.iterdir()) == []
+
+    def test_long_image_name_keeps_prefix_and_index(self, tmp_path):
+        image = FakeLifImage("n" * 200, X, Y, 1, 1, 1, scale=None)
+        _process_lif_tmp([image], tmp_path)
+        produced = list(tmp_path.glob("*.tif"))
+        assert len(produced) == 1
+        assert produced[0].name.startswith("sample_0_")
+        assert len(produced[0].stem) <= 120
+
+    def test_long_stem_and_names_keep_distinct_indices(self, tmp_path):
+        stem = "s" * 200
+        images = [
+            FakeLifImage("a" * 200, X, Y, 1, 1, 1, scale=None, base=0),
+            FakeLifImage("b" * 200, X, Y, 1, 1, 1, scale=None, base=50),
+        ]
+        with patch("czi2tif.read.LifFile", return_value=FakeLifFile(images)):
+            process_lif(
+                tmp_path / f"{stem}.lif",
+                ExportParams(output_dir=tmp_path, bit_depth=16),
+            )
+        produced = sorted(p.name for p in tmp_path.glob("*.tif"))
+        assert len(produced) == 2
+        assert len(set(produced)) == 2
+        for index in (0, 1):
+            matches = [name for name in produced if f"_{index}_" in name]
+            assert len(matches) == 1
+            assert len(matches[0]) <= 124
 
 
 class TestProcessFile:

@@ -42,6 +42,99 @@ _IMAGE_DIMS = ("S", "T", "C", "Z", "Y", "X")
 # rotations, illumination, phases, samples-per-pixel/RGB, ...). Mosaic tiles
 # are handled by dispatch, not squeezed away.
 _UNSUPPORTED_DIMS = ("V", "H", "I", "R", "A", "B")
+# Maximum length of one exported filename component, matching
+# ``export.sanitize_filename_component``.
+_MAX_FILENAME_COMPONENT_LENGTH = 120
+
+
+# ---------------------------------------------------------------------------
+# Plane assembly
+# ---------------------------------------------------------------------------
+
+
+def _cast_is_lossless(source: np.dtype, target: np.dtype) -> bool:
+    """Return whether every value of ``source`` is exactly representable in ``target``."""
+    if source == target:
+        return True
+    if source.kind == "c":
+        if target.kind != "c":
+            return False
+        return _cast_is_lossless(
+            np.empty(0, dtype=source).real.dtype, np.empty(0, dtype=target).real.dtype
+        )
+    if target.kind == "c":
+        return _cast_is_lossless(source, np.empty(0, dtype=target).real.dtype)
+    if source.kind in ("i", "u") and target.kind == "f":
+        # All values of an n-bit integer fit exactly in a float with at least
+        # n significant bits (one fewer for signed, since sign is separate).
+        significant_bits = source.itemsize * 8 - (1 if source.kind == "i" else 0)
+        return significant_bits <= np.finfo(target).nmant + 1
+    if source.kind == "f" and target.kind == "f":
+        source_info = np.finfo(source)
+        target_info = np.finfo(target)
+        return (
+            target_info.nmant >= source_info.nmant
+            and target_info.max >= source_info.max
+            and target_info.tiny <= source_info.tiny
+        )
+    return bool(np.can_cast(source, target, casting="safe"))
+
+
+def _common_plane_dtype(dtypes: Sequence[np.dtype]) -> np.dtype:
+    """Return a lossless common dtype for plane dtypes, or raise ValueError."""
+    unique = list(dict.fromkeys(np.dtype(dtype) for dtype in dtypes))
+    names = ", ".join(str(dtype) for dtype in unique)
+    try:
+        common: np.dtype = np.result_type(*unique)
+    except TypeError as exc:
+        raise ValueError(f"Plane dtypes [{names}] have no lossless common dtype: {exc}") from exc
+    if not all(_cast_is_lossless(dtype, common) for dtype in unique):
+        raise ValueError(
+            f"Plane dtypes [{names}] have no lossless common dtype "
+            f"(np.result_type gives {common}); refusing to cast silently."
+        )
+    return common
+
+
+class _PlaneAssembler:
+    """Accumulate planes into a (T, Z, C, Y, X) array without lossy casts.
+
+    The array starts with the first plane's dtype and is widened to the
+    lossless common dtype when a later plane has a different dtype. If no
+    lossless common dtype exists, ``ValueError`` is raised.
+    """
+
+    def __init__(self, shape_prefix: Tuple[int, ...], plane_shape: Tuple[int, ...]):
+        self.shape = tuple(shape_prefix) + tuple(plane_shape)
+        self.dtype: np.dtype | None = None
+        self.array: np.ndarray | None = None
+        self._dtypes: List[np.dtype] = []
+        self._keys: List[Tuple[int, ...]] = []
+
+    def add(self, key: Tuple[int, ...], plane: np.ndarray) -> None:
+        plane = np.asarray(plane)
+        if self.dtype is None:
+            self.dtype = _common_plane_dtype([plane.dtype])
+            self.array = np.empty(self.shape, dtype=self.dtype)
+        elif plane.dtype != self.dtype:
+            new_dtype = _common_plane_dtype([*self._dtypes, plane.dtype])
+            if new_dtype != self.dtype:
+                assert self.array is not None
+                widened = np.empty(self.shape, dtype=new_dtype)
+                for stored_key in self._keys:
+                    widened[stored_key] = self.array[stored_key]
+                self.array = widened
+                self.dtype = new_dtype
+        if plane.dtype not in self._dtypes:
+            self._dtypes.append(plane.dtype)
+        assert self.array is not None
+        self.array[key] = plane
+        self._keys.append(key)
+
+    def result(self) -> np.ndarray:
+        if self.array is None:
+            raise ValueError("No planes were read; cannot assemble an image array.")
+        return self.array
 
 
 # ---------------------------------------------------------------------------
@@ -281,21 +374,24 @@ def read_czi_scene(czi: CziFile, scene_id: int) -> np.ndarray:
     z_start, n_z = _required_interval(entry, "Z") if "Z" in dims else (0, 1)
     c_start, n_c = _required_interval(entry, "C") if "C" in dims else (0, 1)
 
-    first = _read_czi_plane(czi, dims, scene_id, t_start, z_start, c_start)
-    out = np.empty((n_t, n_z, n_c) + first.shape, dtype=first.dtype)
-    out[0, 0, 0] = first
+    first_shape: Tuple[int, ...] | None = None
+    planes: _PlaneAssembler | None = None
     for ti, t in enumerate(range(t_start, t_start + n_t)):
         for zi, z in enumerate(range(z_start, z_start + n_z)):
             for ci, c in enumerate(range(c_start, c_start + n_c)):
-                if ti == 0 and zi == 0 and ci == 0:
-                    continue
                 plane = _read_czi_plane(czi, dims, scene_id, t, z, c)
-                if plane.shape != first.shape:
+                if first_shape is None:
+                    first_shape = plane.shape
+                    planes = _PlaneAssembler((n_t, n_z, n_c), first_shape)
+                elif plane.shape != first_shape:
                     raise ValueError(
                         f"Inconsistent plane shape {plane.shape} at "
-                        f"T={t}/Z={z}/C={c}; expected {first.shape}."
+                        f"T={t}/Z={z}/C={c}; expected {first_shape}."
                     )
-                out[ti, zi, ci] = plane
+                assert planes is not None
+                planes.add((ti, zi, ci), plane)
+    assert planes is not None
+    out = planes.result()
     logger.debug("Assembled scene %d with shape %s.", scene_id, out.shape)
     return out
 
@@ -352,8 +448,8 @@ def read_czi_mosaic_scene(
     z_start, n_z = _required_interval(entry, "Z") if "Z" in dims else (0, 1)
     c_start, n_c = _required_interval(entry, "C") if "C" in dims else (0, 1)
 
-    first: np.ndarray | None = None
-    out: np.ndarray | None = None
+    first_shape: Tuple[int, ...] | None = None
+    planes: _PlaneAssembler | None = None
     for ti, t in enumerate(range(t_start, t_start + n_t)):
         for zi, z in enumerate(range(z_start, z_start + n_z)):
             for ci, c in enumerate(range(c_start, c_start + n_c)):
@@ -365,20 +461,17 @@ def read_czi_mosaic_scene(
                 if "C" in dims:
                     kwargs["C"] = c
                 plane = _mosaic_plane(czi.read_mosaic(region=region, scale_factor=1, **kwargs))
-                if first is None:
-                    first = plane
-                    out = np.empty((n_t, n_z, n_c) + first.shape, dtype=first.dtype)
-                    assert out is not None
-                    out[ti, zi, ci] = plane
-                else:
-                    assert out is not None and first is not None
-                    if plane.shape != first.shape:
-                        raise ValueError(
-                            f"Inconsistent mosaic plane shape {plane.shape}; "
-                            f"expected {first.shape}."
-                        )
-                    out[ti, zi, ci] = plane
-    assert out is not None
+                if first_shape is None:
+                    first_shape = plane.shape
+                    planes = _PlaneAssembler((n_t, n_z, n_c), first_shape)
+                elif plane.shape != first_shape:
+                    raise ValueError(
+                        f"Inconsistent mosaic plane shape {plane.shape}; expected {first_shape}."
+                    )
+                assert planes is not None
+                planes.add((ti, zi, ci), plane)
+    assert planes is not None
+    out = planes.result()
     logger.debug("Assembled mosaic scene %s with shape %s.", scene_id, out.shape)
     return out
 
@@ -450,6 +543,32 @@ def lif_calibration(scale: Sequence | None) -> Calibration:
     )
 
 
+def _truncate_filename_part(value: str, limit: int) -> str:
+    """Truncate one filename part to ``limit`` chars, avoiding trailing space/dot."""
+    if limit <= 0:
+        return ""
+    if len(value) <= limit:
+        return value
+    return value[:limit].rstrip(" .") or value[:1]
+
+
+def _lif_filename_component(lif_stem: str, index: int, image_name: str) -> str:
+    """Build ``{stem}_{index}_{name}`` within the filename length limit.
+
+    Only the image-name part is sanitized. The index is always preserved, and
+    truncation shortens the image name first (then the stem only if the prefix
+    would otherwise leave no room) so distinct indices cannot collide.
+    """
+    safe_name = sanitize_filename_component(str(image_name))
+    index_part = f"_{index}_"
+    # Reserve at least one character for the sanitized image name.
+    max_stem = max(_MAX_FILENAME_COMPONENT_LENGTH - len(index_part) - 1, 0)
+    stem = _truncate_filename_part(lif_stem, max_stem)
+    name_budget = _MAX_FILENAME_COMPONENT_LENGTH - len(stem) - len(index_part)
+    name = _truncate_filename_part(safe_name, name_budget)
+    return f"{stem}{index_part}{name}"
+
+
 def process_lif(lif_path: Pathlike, export_params: ExportParams) -> None:
     """Convert one LIF file; every T/Z/C frame is exported exactly once."""
     lif_path = Path(lif_path)
@@ -490,8 +609,8 @@ def process_lif(lif_path: Pathlike, export_params: ExportParams) -> None:
                 f"LIF image {image.name!r} returned a non-2D frame with shape "
                 f"{first.shape}; RGB or volumetric frames are not supported."
             )
-        out = np.empty((n_t, n_z, n_c) + first.shape, dtype=first.dtype)
-        out[0, 0, 0] = first
+        planes = _PlaneAssembler((n_t, n_z, n_c), first.shape)
+        planes.add((0, 0, 0), first)
         for ti in range(n_t):
             for zi in range(n_z):
                 for ci in range(n_c):
@@ -503,10 +622,11 @@ def process_lif(lif_path: Pathlike, export_params: ExportParams) -> None:
                             f"LIF image {image.name!r} has inconsistent frame shape "
                             f"{frame.shape}; expected {first.shape}."
                         )
-                    out[ti, zi, ci] = frame
+                    planes.add((ti, zi, ci), frame)
+        out = planes.result()
         logger.info("Assembled LIF image %r with shape %s.", image.name, out.shape)
 
-        safe_name = sanitize_filename_component(f"{lif_path.stem}_{index}_{image.name}")
+        safe_name = _lif_filename_component(lif_path.stem, index, image.name)
         destination = resolve_within_root(export_params.output_dir, safe_name + ".tif")
         write_tiff(destination, out, "TZCYX", calibration, export_params)
 
