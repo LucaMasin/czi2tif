@@ -14,7 +14,9 @@ Each CZI scene, each LIF image, and each ND2 position becomes one ImageJ-compati
 
 8-bit RGB output uses ImageJ hyperstack metadata. Wider RGB output uses standard RGB TIFF tags because the ImageJ writer supports RGB only at 8 bits.
 
-X and Y calibration is stored in TIFF resolution tags as pixels per micrometer with the micrometer resolution unit. Multi-plane Z-stacks store the Z step as ImageJ spacing in micrometers when the step is known. ND2 time series store a known time loop interval as ImageJ `finterval` in seconds.
+X and Y calibration is stored in TIFF resolution tags as pixels per micrometer with the micrometer resolution unit. Multi-plane Z-stacks store the Z step as ImageJ spacing in micrometers when the step is known. Time series store a known frame interval as ImageJ `finterval` in seconds: ND2 from the experiment time loop, CZI from the image time positions, and LIF from the time scale when more than one frame is present.
+
+Grayscale multi-channel output writes source channel names as ImageJ `Labels` when every channel has a name. CZI names come from the image dimension channels and ND2 names come from the file channel metadata. LIF channel names are not exposed by readlif and are omitted. RGB output omits channel labels.
 
 ## Bit depth
 
@@ -30,7 +32,7 @@ Pixel values are preserved exactly, with no implicit contrast normalization or r
 
 ## Calibration
 
-Calibration comes from file metadata. CZI distance values are stored in meters and converted to micrometers. LIF scale values are pixels per micrometer per axis and converted to pixel size in micrometers. The LIF time scale is never used as Z spacing. ND2 voxel sizes are already in micrometers. X and Y are used directly. Z is used only when the file has a multi-plane Z stack, so placeholder Z values on single-plane images are ignored.
+Calibration comes from file metadata. CZI distance values are stored in meters and converted to micrometers. LIF scale values are pixels per micrometer per axis and converted to pixel size in micrometers. The LIF time scale is never used as Z spacing; for multi-frame images it is converted from frames per second to a frame interval in seconds. CZI time positions use an interval increment or a regular offsets list in seconds. ND2 voxel sizes are already in micrometers. X and Y are used directly. Z is used only when the file has a multi-plane Z stack, so placeholder Z values on single-plane images are ignored.
 
 ND2 RGB samples are stored in BGR component order and are converted to RGB on export.
 

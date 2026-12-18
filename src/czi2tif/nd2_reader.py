@@ -201,6 +201,34 @@ def nd2_frame_interval_s(nd2_file: object) -> float | None:
     return None
 
 
+def nd2_channel_names(nd2_file: object) -> List[str] | None:
+    """Return ordered ND2 channel names from ``ND2File.metadata``.
+
+    Missing, empty, or incomplete channel metadata returns ``None`` instead
+    of inventing placeholder names.
+    """
+    metadata = getattr(nd2_file, "metadata", None)
+    if metadata is None:
+        return None
+    channels = _field(metadata, "channels")
+    if not channels:
+        return None
+    try:
+        entries = list(channels)
+    except TypeError:
+        logger.warning("Ignoring malformed ND2 channel metadata %r.", channels)
+        return None
+    names: List[str] = []
+    for index, entry in enumerate(entries):
+        channel = _field(entry, "channel")
+        name = _field(channel, "name") if channel is not None else _field(entry, "name")
+        if not isinstance(name, str) or not name.strip():
+            logger.warning("Ignoring ND2 channel names: channel %d has no name.", index)
+            return None
+        names.append(name)
+    return names or None
+
+
 def _nd2_position_array(
     nd2_file: object,
     entries: Sequence[Tuple[str, int]],
@@ -280,6 +308,9 @@ def process_nd2(nd2_path: Pathlike, export_params: ExportParams) -> None:
             frame_interval_s = nd2_frame_interval_s(nd2_file)
             if frame_interval_s is not None:
                 calibration = replace(calibration, frame_interval_s=frame_interval_s)
+        channel_names = None
+        if not rgb and dict(entries).get("C", 1) > 1:
+            channel_names = nd2_channel_names(nd2_file)
         planned = [
             (
                 position,
@@ -304,7 +335,14 @@ def process_nd2(nd2_path: Pathlike, export_params: ExportParams) -> None:
                 samples_size=samples_size,
             )
             logger.info("Assembled ND2 position %d with shape %s.", position, img.shape)
-            write_tiff(destination, img, axes, calibration, export_params)
+            write_tiff(
+                destination,
+                img,
+                axes,
+                calibration,
+                export_params,
+                channel_names=channel_names,
+            )
     finally:
         close = getattr(nd2_file, "close", None)
         if callable(close):

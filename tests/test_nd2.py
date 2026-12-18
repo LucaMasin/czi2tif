@@ -14,7 +14,12 @@ from tifffile import TiffFile, imread
 
 from czi2tif.czi2tif import main
 from czi2tif.export import Calibration, ExportParams
-from czi2tif.nd2_reader import nd2_calibration, nd2_frame_interval_s, process_nd2
+from czi2tif.nd2_reader import (
+    nd2_calibration,
+    nd2_channel_names,
+    nd2_frame_interval_s,
+    process_nd2,
+)
 from czi2tif.read import SUPPORTED_SUFFIXES, process_file
 
 VoxelSize = namedtuple("VoxelSize", "x y z")
@@ -27,7 +32,7 @@ class FakeND2File:
     a singleton P axis, matching ND2File.asarray(position=...).
     """
 
-    def __init__(self, sizes, data, voxel=None, is_rgb=False, experiment=None):
+    def __init__(self, sizes, data, voxel=None, is_rgb=False, experiment=None, metadata=None):
         self._sizes = dict(sizes)
         self._data = np.asarray(data)
         expected_shape = tuple(self._sizes.values())
@@ -36,6 +41,7 @@ class FakeND2File:
         self._voxel = voxel if voxel is not None else VoxelSize(0.5, 0.5, 2.0)
         self._is_rgb = is_rgb
         self._experiment = list(experiment) if experiment is not None else []
+        self._metadata = metadata
         self.position_calls = []
         self.closed = False
 
@@ -50,6 +56,10 @@ class FakeND2File:
     @property
     def experiment(self):
         return self._experiment
+
+    @property
+    def metadata(self):
+        return self._metadata
 
     def voxel_size(self):
         return self._voxel
@@ -73,6 +83,12 @@ def _run_nd2(fake, tmp_path, name="sample.nd2", **params_kwargs):
     with patch("czi2tif.nd2_reader.ND2File", return_value=fake):
         process_nd2(tmp_path / name, params)
     return params
+
+
+def _channel_metadata(*names):
+    return SimpleNamespace(
+        channels=[SimpleNamespace(channel=SimpleNamespace(name=name)) for name in names]
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -181,6 +197,57 @@ class TestNd2FrameInterval:
         _run_nd2(fake, tmp_path, bit_depth=16)
         with TiffFile(tmp_path / "sample_0.tif") as tf:
             assert "finterval" not in tf.imagej_metadata
+
+    def test_channel_labels_written_from_metadata(self, tmp_path):
+        sizes = {"T": 2, "C": 2, "Y": 4, "X": 6}
+        data = np.zeros((2, 2, 4, 6), dtype=np.uint16)
+        fake = FakeND2File(sizes, data, metadata=_channel_metadata("DAPI", "GFP"))
+        _run_nd2(fake, tmp_path, bit_depth=16)
+        with TiffFile(tmp_path / "sample_0.tif") as tf:
+            assert tf.imagej_metadata["Labels"] == ["DAPI", "GFP"]
+
+    def test_channel_labels_omitted_without_metadata(self, tmp_path):
+        sizes = {"C": 2, "Y": 4, "X": 6}
+        data = np.zeros((2, 4, 6), dtype=np.uint16)
+        fake = FakeND2File(sizes, data)
+        _run_nd2(fake, tmp_path, bit_depth=16)
+        with TiffFile(tmp_path / "sample_0.tif") as tf:
+            assert "Labels" not in tf.imagej_metadata
+
+    def test_channel_labels_count_mismatch_omitted(self, tmp_path):
+        sizes = {"C": 3, "Y": 4, "X": 6}
+        data = np.zeros((3, 4, 6), dtype=np.uint16)
+        fake = FakeND2File(sizes, data, metadata=_channel_metadata("DAPI", "GFP"))
+        _run_nd2(fake, tmp_path, bit_depth=16)
+        with TiffFile(tmp_path / "sample_0.tif") as tf:
+            assert "Labels" not in tf.imagej_metadata
+
+
+class TestNd2ChannelNames:
+    def test_names_from_metadata_channels(self):
+        fake = SimpleNamespace(metadata=_channel_metadata("DAPI", "GFP"))
+        assert nd2_channel_names(fake) == ["DAPI", "GFP"]
+
+    def test_mapping_metadata(self):
+        fake = SimpleNamespace(metadata={"channels": [{"channel": {"name": "Cy5"}}]})
+        assert nd2_channel_names(fake) == ["Cy5"]
+
+    def test_missing_or_empty_metadata_unknown(self):
+        assert nd2_channel_names(SimpleNamespace()) is None
+        assert nd2_channel_names(SimpleNamespace(metadata=None)) is None
+        assert nd2_channel_names(SimpleNamespace(metadata=SimpleNamespace(channels=None))) is None
+        assert nd2_channel_names(SimpleNamespace(metadata=SimpleNamespace(channels=[]))) is None
+
+    def test_blank_or_missing_channel_name_unknown(self):
+        assert nd2_channel_names(SimpleNamespace(metadata=_channel_metadata("DAPI", ""))) is None
+        missing = SimpleNamespace(
+            channels=[SimpleNamespace(channel=SimpleNamespace())],
+        )
+        assert nd2_channel_names(SimpleNamespace(metadata=missing)) is None
+
+    def test_malformed_channels_unknown(self):
+        fake = SimpleNamespace(metadata=SimpleNamespace(channels=5))
+        assert nd2_channel_names(fake) is None
 
 
 class TestNd2Grayscale:
@@ -330,12 +397,19 @@ class TestNd2Rgb:
         data[0] = 10  # B
         data[1] = 20  # G
         data[2] = 30  # R
-        fake = FakeND2File(sizes, data, voxel=VoxelSize(0.5, 0.5, 1.0), is_rgb=True)
+        fake = FakeND2File(
+            sizes,
+            data,
+            voxel=VoxelSize(0.5, 0.5, 1.0),
+            is_rgb=True,
+            metadata=_channel_metadata("Red", "Green", "Blue"),
+        )
         _run_nd2(fake, tmp_path)
         with TiffFile(tmp_path / "sample_0.tif") as tf:
             assert tf.series[0].axes == "YXS"
             expected = np.moveaxis(data[::-1], 0, -1)
             assert np.array_equal(tf.asarray(), expected)
+            assert "Labels" not in tf.imagej_metadata
 
     def test_four_sample_bgra_swaps_only_colour_channels(self, tmp_path):
         sizes = {"Y": 4, "X": 5, "S": 4}

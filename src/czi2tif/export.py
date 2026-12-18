@@ -341,6 +341,43 @@ def resolve_within_root(root: Path, *parts: str) -> Path:
     return candidate
 
 
+def _channel_labels(
+    axes: str, array: np.ndarray, channel_names: Optional[Sequence[str]]
+) -> Optional[List[str]]:
+    """Return validated ImageJ ``Labels`` for grayscale multi-channel data."""
+    if channel_names is None:
+        return None
+    if isinstance(channel_names, (str, bytes)):
+        logger.warning("Omitting ImageJ channel labels: expected a sequence of names.")
+        return None
+    if _is_rgb_axes(axes):
+        logger.debug("Omitting ImageJ channel labels for RGB output.")
+        return None
+    c_index = axes.find("C")
+    if c_index == -1 or array.shape[c_index] <= 1:
+        return None
+    names = list(channel_names)
+    channel_count = array.shape[c_index]
+    if len(names) != channel_count:
+        logger.warning(
+            "Omitting ImageJ channel labels: got %d names for %d channels.",
+            len(names),
+            channel_count,
+        )
+        return None
+    labels: List[str] = []
+    for index, name in enumerate(names):
+        if not isinstance(name, str) or not name.strip():
+            logger.warning(
+                "Omitting ImageJ channel labels: invalid name for channel %d: %r.",
+                index,
+                name,
+            )
+            return None
+        labels.append(name.strip())
+    return labels
+
+
 def _tiff_metadata(
     axes: str, calibration: Calibration, array: np.ndarray
 ) -> Tuple[dict, Optional[Tuple[float, float]], Optional[RESUNIT]]:
@@ -424,6 +461,7 @@ def write_tiff(
     axes: Sequence[str] | str,
     calibration: Calibration,
     params: ExportParams,
+    channel_names: Optional[Sequence[str]] = None,
 ) -> Path:
     """Write one TIFF file through the single export boundary.
 
@@ -435,6 +473,8 @@ def write_tiff(
             ``"TZCYXS"``.
         calibration: Physical pixel sizes in micrometers (unknown = None).
         params: Export settings (bit depth, overwrite policy).
+        channel_names: Optional source channel names. Written as ImageJ
+            ``Labels`` only for grayscale multi-channel output.
 
     Returns:
         The final output path.
@@ -461,6 +501,10 @@ def write_tiff(
     normalized, normalized_axes = normalize_axes(np.asarray(array), axes)
     converted = _prepare_export_dtype(normalized, normalized_axes, params.bit_depth)
     metadata, resolution, resolution_unit = _tiff_metadata(normalized_axes, calibration, converted)
+    labels = _channel_labels(normalized_axes, converted, channel_names)
+    if labels is not None:
+        # tifffile >=2024.4.24 writes a list as separate ImageJ Labels entries.
+        metadata["Labels"] = labels
 
     root_resolved.mkdir(parents=True, exist_ok=True)
 

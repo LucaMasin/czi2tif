@@ -10,8 +10,11 @@ from tifffile import TiffFile
 
 from czi2tif.export import Calibration, ExportParams
 from czi2tif.read import (
+    czi_channel_names,
+    czi_frame_interval_s,
     get_calibration,
     lif_calibration,
+    lif_frame_interval_s,
     process_czi,
     process_file,
     process_lif,
@@ -172,6 +175,46 @@ def _czi_xml(x=None, y=None, z=None, ns=None):
     return root
 
 
+def _czi_channels_xml(channels):
+    entries = "".join(
+        f'<Channel Id="Channel:{index}" Name="{name}"/>' for index, name in enumerate(channels)
+    )
+    return f"<Channels>{entries}</Channels>"
+
+
+def _czi_document_xml(
+    *,
+    t_inner="",
+    channels=None,
+    display_channels=None,
+    timespan=None,
+    extra="",
+    namespace=None,
+):
+    root_open = f'<ImageDocument xmlns="{namespace}">' if namespace else "<ImageDocument>"
+    parts = [root_open, "<Metadata>"]
+    if timespan is not None:
+        value, unit = timespan
+        parts.append(
+            "<Experiment><ExperimentBlocks><AcquisitionBlock><SubDimensionSetups>"
+            "<TimeSeriesSetup><Interval><TimeSpan>"
+            f"<Value>{value}</Value><DefaultUnitFormat>{unit}</DefaultUnitFormat>"
+            "</TimeSpan></Interval></TimeSeriesSetup>"
+            "</SubDimensionSetups></AcquisitionBlock></ExperimentBlocks></Experiment>"
+        )
+    parts.append("<Information><Image><Dimensions>")
+    if channels is not None:
+        parts.append(_czi_channels_xml(channels))
+    if t_inner:
+        parts.append("<T>" + t_inner + "</T>")
+    parts.append("</Dimensions></Image></Information>")
+    if display_channels is not None:
+        parts.append("<DisplaySetting>" + _czi_channels_xml(display_channels) + "</DisplaySetting>")
+    parts.append(extra)
+    parts.append("</Metadata></ImageDocument>")
+    return ET.fromstring("".join(parts))
+
+
 # ---------------------------------------------------------------------------
 # CZI calibration
 # ---------------------------------------------------------------------------
@@ -245,6 +288,87 @@ class TestCziCalibration:
         assert cal.pixel_size_y_um == pytest.approx(2.0)
         assert cal.z_step_um is None
 
+    @pytest.mark.parametrize(
+        "t_inner, expected",
+        [
+            (
+                "<Positions><Interval><Start>0</Start><Increment>1.5</Increment>"
+                "</Interval></Positions>",
+                1.5,
+            ),
+            ("<Positions><List><Offsets>0 0.5 1.0 1.5</Offsets></List></Positions>", 0.5),
+            ("<Positions><List><Offsets>0 2</Offsets></List></Positions>", 2.0),
+        ],
+    )
+    def test_frame_interval_from_time_positions(self, t_inner, expected):
+        cal = get_calibration(_czi_document_xml(t_inner=t_inner))
+        assert cal.frame_interval_s == pytest.approx(expected)
+
+    @pytest.mark.parametrize(
+        "t_inner",
+        [
+            "<Positions><Interval><Start>0</Start></Interval></Positions>",
+            "<Positions><Interval><Increment>0</Increment></Interval></Positions>",
+            "<Positions><Interval><Increment>-1</Increment></Interval></Positions>",
+            "<Positions><Interval><Increment>nan</Increment></Interval></Positions>",
+            "<Positions><Interval><Increment>inf</Increment></Interval></Positions>",
+            "<Positions><Interval><Increment>oops</Increment></Interval></Positions>",
+            "<Positions><List><Offsets>0</Offsets></List></Positions>",
+            "<Positions><List><Offsets>0 1 3</Offsets></List></Positions>",
+            "<Positions><List><Offsets>0 -1 2</Offsets></List></Positions>",
+            "<Positions><List><Offsets>0 oops 2</Offsets></List></Positions>",
+        ],
+    )
+    def test_invalid_frame_interval_unknown(self, t_inner):
+        assert czi_frame_interval_s(_czi_document_xml(t_inner=t_inner)) is None
+
+    def test_frame_interval_ignores_decoy_time_positions(self):
+        decoy = (
+            "<Other><T><Positions><Interval><Increment>3</Increment></Interval>"
+            "</Positions></T></Other>"
+        )
+        root = _czi_document_xml(extra=decoy)
+        assert czi_frame_interval_s(root) is None
+
+    def test_frame_interval_namespaced(self):
+        root = _czi_document_xml(
+            t_inner="<Positions><Interval><Increment>0.25</Increment></Interval></Positions>",
+            namespace="urn:zeiss",
+        )
+        assert czi_frame_interval_s(root) == pytest.approx(0.25)
+
+    @pytest.mark.parametrize(
+        "value, unit, expected",
+        [("2", "s", 2.0), ("500", "ms", 0.5), ("2", "min", 120.0)],
+    )
+    def test_setup_timespan_fallback_converts_units(self, value, unit, expected):
+        root = _czi_document_xml(timespan=(value, unit))
+        assert czi_frame_interval_s(root) == pytest.approx(expected)
+
+    def test_setup_timespan_rejects_unknown_unit(self):
+        assert czi_frame_interval_s(_czi_document_xml(timespan=("2", "fortnights"))) is None
+
+    def test_channel_names_from_image_channels(self):
+        root = _czi_document_xml(channels=["DAPI", "GFP"])
+        assert czi_channel_names(root) == ["DAPI", "GFP"]
+
+    def test_channel_names_ignore_display_setting_when_image_names_exist(self):
+        root = _czi_document_xml(channels=["DAPI", "GFP"], display_channels=["wrong", "bad"])
+        assert czi_channel_names(root) == ["DAPI", "GFP"]
+
+    def test_channel_names_fallback_to_display_setting(self):
+        root = _czi_document_xml(display_channels=["Cy5", "Bright"])
+        assert czi_channel_names(root) == ["Cy5", "Bright"]
+
+    def test_channel_names_missing_or_blank_unknown(self):
+        assert czi_channel_names(ET.fromstring("<root/>")) is None
+        assert czi_channel_names(_czi_document_xml(channels=[])) is None
+        assert czi_channel_names(_czi_document_xml(channels=["DAPI", ""])) is None
+
+    def test_channel_names_namespaced(self):
+        root = _czi_document_xml(channels=["DAPI", "GFP"], namespace="urn:zeiss")
+        assert czi_channel_names(root) == ["DAPI", "GFP"]
+
 
 class TestLifCalibration:
     def test_xyz_reciprocals_time_ignored(self):
@@ -252,6 +376,19 @@ class TestLifCalibration:
         assert cal.pixel_size_x_um == pytest.approx(0.25)
         assert cal.pixel_size_y_um == pytest.approx(0.5)
         assert cal.z_step_um == pytest.approx(2.0)
+        assert cal.frame_interval_s is None
+
+    def test_frame_interval_from_time_scale(self):
+        assert lif_frame_interval_s((4.0, 2.0, 0.5, 30.0)) == pytest.approx(1.0 / 30.0)
+
+    @pytest.mark.parametrize("bad", [None, 0.0, -30.0, float("inf"), float("nan"), "oops"])
+    def test_invalid_time_scale_unknown(self, bad):
+        assert lif_frame_interval_s((4.0, 2.0, 0.5, bad)) is None
+
+    def test_malformed_time_scale_unknown(self):
+        assert lif_frame_interval_s(None) is None
+        assert lif_frame_interval_s((4.0, 2.0, 0.5)) is None
+        assert lif_frame_interval_s(5.0) is None
 
     def test_none_scale_unknown(self):
         assert lif_calibration(None) == Calibration()
@@ -583,6 +720,49 @@ class TestProcessCzi:
         with TiffFile(tmp_path / "tile_0.tif") as tf:
             assert np.array_equal(tf.asarray(), _plane(9))
 
+    def test_time_series_writes_finterval_and_channel_labels(self, tmp_path):
+        t_inner = "<Positions><Interval><Increment>0.5</Increment></Interval></Positions>"
+        fake = FakeCzi(
+            "TCZYX",
+            [{"T": (0, 2), "C": (0, 2), "Z": (0, 1)}],
+            _sczt_planes([0], range(2), range(1), range(2)),
+            meta=_czi_document_xml(t_inner=t_inner, channels=["DAPI", "GFP"]),
+        )
+        params = ExportParams(output_dir=tmp_path, bit_depth=16)
+        with patch("czi2tif.read.CziFile", return_value=fake):
+            process_czi(tmp_path / "time.czi", params)
+        with TiffFile(tmp_path / "time_0.tif") as tf:
+            assert tf.imagej_metadata["finterval"] == pytest.approx(0.5)
+            assert tf.imagej_metadata["Labels"] == ["DAPI", "GFP"]
+
+    def test_single_timepoint_omits_finterval_but_keeps_labels(self, tmp_path):
+        t_inner = "<Positions><Interval><Increment>0.5</Increment></Interval></Positions>"
+        fake = FakeCzi(
+            "TCZYX",
+            [{"T": (0, 1), "C": (0, 2), "Z": (0, 1)}],
+            _sczt_planes([0], range(1), range(1), range(2)),
+            meta=_czi_document_xml(t_inner=t_inner, channels=["DAPI", "GFP"]),
+        )
+        params = ExportParams(output_dir=tmp_path, bit_depth=16)
+        with patch("czi2tif.read.CziFile", return_value=fake):
+            process_czi(tmp_path / "single.czi", params)
+        with TiffFile(tmp_path / "single_0.tif") as tf:
+            assert "finterval" not in tf.imagej_metadata
+            assert tf.imagej_metadata["Labels"] == ["DAPI", "GFP"]
+
+    def test_incomplete_channel_names_omit_labels(self, tmp_path):
+        fake = FakeCzi(
+            "TCZYX",
+            [{"T": (0, 1), "C": (0, 2), "Z": (0, 1)}],
+            _sczt_planes([0], range(1), range(1), range(2)),
+            meta=_czi_document_xml(channels=["DAPI", ""]),
+        )
+        params = ExportParams(output_dir=tmp_path, bit_depth=16)
+        with patch("czi2tif.read.CziFile", return_value=fake):
+            process_czi(tmp_path / "unnamed.czi", params)
+        with TiffFile(tmp_path / "unnamed_0.tif") as tf:
+            assert "Labels" not in tf.imagej_metadata
+
 
 # ---------------------------------------------------------------------------
 # LIF fakes and tests
@@ -684,6 +864,25 @@ class TestProcessLif:
         _process_lif_tmp([image], tmp_path)
         with TiffFile(tmp_path / "sample_0_p.tif") as tf:
             assert tf.pages[0].tags["XResolution"].value == (1, 1)
+
+    def test_time_series_writes_finterval_from_time_scale(self, tmp_path):
+        image = FakeLifImage("movie", X, Y, nz=1, nt=2, channels=1, scale=(4.0, 2.0, 0.5, 10.0))
+        _process_lif_tmp([image], tmp_path)
+        with TiffFile(tmp_path / "sample_0_movie.tif") as tf:
+            assert tf.imagej_metadata["finterval"] == pytest.approx(0.1)
+
+    def test_single_timepoint_omits_finterval(self, tmp_path):
+        image = FakeLifImage("one", X, Y, nz=1, nt=1, channels=1, scale=(4.0, 2.0, 0.5, 10.0))
+        _process_lif_tmp([image], tmp_path)
+        with TiffFile(tmp_path / "sample_0_one.tif") as tf:
+            assert "finterval" not in tf.imagej_metadata
+
+    @pytest.mark.parametrize("bad", [None, 0.0, -30.0, float("inf"), float("nan"), "oops"])
+    def test_invalid_time_scale_omits_finterval(self, tmp_path, bad):
+        image = FakeLifImage("bad", X, Y, nz=1, nt=2, channels=1, scale=(4.0, 2.0, 0.5, bad))
+        _process_lif_tmp([image], tmp_path)
+        with TiffFile(tmp_path / "sample_0_bad.tif") as tf:
+            assert "finterval" not in tf.imagej_metadata
 
     def test_mixed_frame_dtypes_promoted_without_corruption(self, tmp_path):
         image = FakeLifImage("mixed", 2, 2, nz=2, nt=1, channels=1, scale=None)

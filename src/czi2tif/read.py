@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 import xml.etree.ElementTree as ET
+from dataclasses import replace
 from pathlib import Path
 from typing import Dict, Iterable, List, Mapping, Sequence, Tuple
 
@@ -147,6 +148,44 @@ def _local_name(tag: str) -> str:
     return tag.rpartition("}")[2]
 
 
+def _child_element(element: ET.Element | None, name: str) -> ET.Element | None:
+    if element is None:
+        return None
+    return next((child for child in element if _local_name(child.tag) == name), None)
+
+
+def _path_element(element: ET.Element | None, *names: str) -> ET.Element | None:
+    for name in names:
+        element = _child_element(element, name)
+        if element is None:
+            return None
+    return element
+
+
+def _find_metadata_element(meta: ET.Element) -> ET.Element | None:
+    for element in meta.iter():
+        if _local_name(element.tag) == "Metadata":
+            return element
+    return None
+
+
+def _find_image_element(meta: ET.Element) -> ET.Element | None:
+    for metadata in meta.iter():
+        if _local_name(metadata.tag) != "Metadata":
+            continue
+        image = _path_element(metadata, "Information", "Image")
+        if image is not None:
+            return image
+    for element in meta.iter():
+        if _local_name(element.tag) == "Information":
+            image = _child_element(element, "Image")
+            if image is not None:
+                return image
+    if _local_name(meta.tag) == "Image":
+        return meta
+    return None
+
+
 def _find_scaling_items(meta: ET.Element) -> ET.Element | None:
     """Return the ``Metadata/Scaling/Items`` element, ignoring namespaces."""
     for metadata in meta.iter():
@@ -212,8 +251,252 @@ def _pixel_size_um(text: str | None, axis: str) -> float | None:
     return size_um
 
 
+_TIME_UNIT_SECONDS = {
+    "s": 1.0,
+    "sec": 1.0,
+    "second": 1.0,
+    "seconds": 1.0,
+    "ms": 1e-3,
+    "millisecond": 1e-3,
+    "milliseconds": 1e-3,
+    "us": 1e-6,
+    "µs": 1e-6,
+    "μs": 1e-6,
+    "microsecond": 1e-6,
+    "microseconds": 1e-6,
+    "ns": 1e-9,
+    "nanosecond": 1e-9,
+    "nanoseconds": 1e-9,
+    "min": 60.0,
+    "minute": 60.0,
+    "minutes": 60.0,
+    "h": 3600.0,
+    "hr": 3600.0,
+    "hour": 3600.0,
+    "hours": 3600.0,
+}
+
+
+def _positive_seconds(text: str | None, label: str) -> float | None:
+    if text is None or not text.strip():
+        logger.warning("Ignoring missing or blank CZI %s value.", label)
+        return None
+    try:
+        value = float(text)
+    except (TypeError, ValueError):
+        logger.warning("Ignoring malformed CZI %s value %r.", label, text)
+        return None
+    if not np.isfinite(value) or value <= 0:
+        logger.warning("Ignoring non-positive or non-finite CZI %s value %r.", label, text)
+        return None
+    return value
+
+
+def _time_unit_factor(unit: str | None, label: str) -> float | None:
+    if unit is None or not unit.strip():
+        return 1.0
+    factor = _TIME_UNIT_SECONDS.get(unit.strip().lower())
+    if factor is None:
+        logger.warning("Ignoring CZI %s with unsupported time unit %r.", label, unit)
+    return factor
+
+
+def _czi_interval_seconds(interval: ET.Element, label: str) -> float | None:
+    increment = _child_element(interval, "Increment")
+    if increment is None:
+        logger.debug("CZI %s has no Increment value.", label)
+        return None
+    value = _positive_seconds(increment.text, f"{label} increment")
+    if value is None:
+        return None
+    unit_node = _child_element(interval, "DefaultUnitFormat")
+    unit_text = (
+        interval.get("Unit")
+        or increment.get("Unit")
+        or (unit_node.text if unit_node is not None else None)
+    )
+    factor = _time_unit_factor(unit_text, label)
+    if factor is None:
+        return None
+    seconds = value * factor
+    if not np.isfinite(seconds) or seconds <= 0:
+        logger.warning("Ignoring non-positive or non-finite CZI %s %r.", label, seconds)
+        return None
+    return seconds
+
+
+def _czi_timespan_seconds(timespan: ET.Element, label: str) -> float | None:
+    value_node = _child_element(timespan, "Value")
+    text = value_node.text if value_node is not None else timespan.text
+    value = _positive_seconds(text, label)
+    if value is None:
+        return None
+    unit_node = _child_element(timespan, "DefaultUnitFormat")
+    unit_text = unit_node.text if unit_node is not None else timespan.get("Unit")
+    factor = _time_unit_factor(unit_text, label)
+    if factor is None:
+        return None
+    seconds = value * factor
+    if not np.isfinite(seconds) or seconds <= 0:
+        logger.warning("Ignoring non-positive or non-finite CZI %s %r.", label, seconds)
+        return None
+    return seconds
+
+
+def _czi_offsets_seconds(positions: ET.Element) -> float | None:
+    offset_nodes = [
+        element for element in positions.iter() if _local_name(element.tag) == "Offsets"
+    ]
+    candidates: List[float] = []
+    for node in offset_nodes:
+        tokens = (node.text or "").split()
+        if len(tokens) < 2:
+            continue
+        try:
+            offsets = [float(token) for token in tokens]
+        except ValueError:
+            logger.warning("Ignoring malformed CZI T offsets %r.", node.text)
+            return None
+        if not all(np.isfinite(value) for value in offsets):
+            logger.warning("Ignoring non-finite CZI T offsets %r.", node.text)
+            return None
+        differences = np.diff(offsets)
+        if not np.all(differences > 0):
+            logger.warning("Ignoring non-increasing CZI T offsets %r.", node.text)
+            return None
+        step = float(differences[0])
+        if not np.allclose(differences, step, rtol=1e-6, atol=1e-9):
+            logger.warning(
+                "Ignoring irregular CZI T offsets %r: no single frame interval.",
+                node.text,
+            )
+            return None
+        candidates.append(step)
+    if not candidates:
+        return None
+    if not all(np.isclose(step, candidates[0], rtol=1e-6, atol=1e-9) for step in candidates[1:]):
+        logger.warning("Ignoring conflicting CZI T offset lists.")
+        return None
+    return candidates[0]
+
+
+def _czi_setup_interval_s(meta: ET.Element) -> float | None:
+    candidates: List[float] = []
+    for metadata in meta.iter():
+        if _local_name(metadata.tag) != "Metadata":
+            continue
+        experiment = _child_element(metadata, "Experiment")
+        blocks = _path_element(experiment, "ExperimentBlocks")
+        if blocks is None:
+            continue
+        for block in blocks:
+            if _local_name(block.tag) != "AcquisitionBlock":
+                continue
+            setups = _child_element(block, "SubDimensionSetups")
+            timeseries = _child_element(setups, "TimeSeriesSetup")
+            interval = _child_element(timeseries, "Interval")
+            timespan = _child_element(interval, "TimeSpan")
+            if timespan is None:
+                continue
+            seconds = _czi_timespan_seconds(timespan, "TimeSeriesSetup interval")
+            if seconds is not None:
+                candidates.append(seconds)
+    if not candidates:
+        return None
+    if not all(
+        np.isclose(seconds, candidates[0], rtol=1e-9, atol=1e-12) for seconds in candidates[1:]
+    ):
+        logger.warning("Ignoring conflicting CZI TimeSeriesSetup intervals.")
+        return None
+    return candidates[0]
+
+
+def czi_frame_interval_s(meta: ET.Element) -> float | None:
+    """Return the CZI frame interval in seconds, or ``None`` when unknown.
+
+    The authoritative image time metadata is stored under
+    ``Metadata/Information/Image/Dimensions/T/Positions`` as an interval
+    increment or a regular list of offsets, both in seconds. Invalid,
+    non-positive, irregular, or conflicting values are ignored rather than
+    guessed. The acquisition setup interval is used only when the image time
+    positions do not define one.
+    """
+    image = _find_image_element(meta)
+    t_node = None
+    if image is not None:
+        t_node = _path_element(image, "Dimensions", "T")
+    else:
+        for element in meta.iter():
+            if _local_name(element.tag) == "T" and _child_element(element, "Positions") is not None:
+                t_node = element
+                break
+    if t_node is not None:
+        positions = _child_element(t_node, "Positions")
+        if positions is not None:
+            interval = _child_element(positions, "Interval")
+            if interval is not None:
+                increment = _child_element(interval, "Increment")
+                if increment is not None:
+                    return _czi_interval_seconds(interval, "CZI T interval")
+                timespan = _child_element(interval, "TimeSpan")
+                if timespan is not None:
+                    return _czi_timespan_seconds(timespan, "CZI T interval")
+                return None
+            offsets = _czi_offsets_seconds(positions)
+            if offsets is not None:
+                return offsets
+    return _czi_setup_interval_s(meta)
+
+
+def czi_channel_names(meta: ET.Element) -> List[str] | None:
+    """Return ordered CZI channel names, or ``None`` when unavailable.
+
+    Names come from the image dimension channels container. Display setting
+    channel names are used only when the image dimension channels are absent.
+    Partial or blank names are ignored rather than filled in.
+    """
+    image = _find_image_element(meta)
+    containers: List[ET.Element] = []
+    image_channels = _path_element(image, "Dimensions", "Channels")
+    if image_channels is not None:
+        containers.append(image_channels)
+    metadata = _find_metadata_element(meta)
+    if metadata is not None:
+        display_channels = _path_element(metadata, "DisplaySetting", "Channels")
+        if display_channels is not None and display_channels is not image_channels:
+            containers.append(display_channels)
+    elif image_channels is None:
+        for element in meta.iter():
+            if _local_name(element.tag) == "Channels" and any(
+                _local_name(child.tag) == "Channel" for child in element
+            ):
+                containers.append(element)
+                break
+    for container in containers:
+        names: List[str] = []
+        complete = True
+        for child in container:
+            if _local_name(child.tag) != "Channel":
+                continue
+            name = child.get("Name")
+            if name is None:
+                name_node = _child_element(child, "Name")
+                name = name_node.text if name_node is not None else None
+            if name is None or not name.strip():
+                logger.warning(
+                    "Ignoring CZI channel names: channel %d has no name.",
+                    len(names),
+                )
+                complete = False
+                break
+            names.append(name)
+        if names and complete:
+            return names
+    return None
+
+
 def get_calibration(meta: ET.Element) -> Calibration:
-    """Extract physical pixel sizes from CZI metadata.
+    """Extract physical pixel sizes and time interval from CZI metadata.
 
     Missing axes stay ``None`` (unknown calibration is reported, never
     fabricated); a missing X axis no longer discards available Y/Z data.
@@ -225,6 +508,7 @@ def get_calibration(meta: ET.Element) -> Calibration:
         pixel_size_x_um=_pixel_size_um(values.get("X"), "X"),
         pixel_size_y_um=_pixel_size_um(values.get("Y"), "Y"),
         z_step_um=_pixel_size_um(values.get("Z"), "Z"),
+        frame_interval_s=czi_frame_interval_s(meta),
     )
 
 
@@ -655,11 +939,25 @@ def read_czi_mosaic_scene(
     return out
 
 
+def _czi_scene_channel_names(
+    channel_names: List[str] | None,
+    entry: Mapping[str, Tuple[int, int]],
+    dims: str,
+) -> List[str] | None:
+    if channel_names is None or "C" not in dims:
+        return None
+    c_start, n_c = _interval(entry, "C")
+    if c_start < 0 or c_start + n_c > len(channel_names):
+        return None
+    return channel_names[c_start : c_start + n_c]
+
+
 def process_czi(czi_file: Pathlike, export_params: ExportParams) -> None:
     """Convert one CZI file; every scene becomes its own TIFF."""
     czi_path = Path(czi_file)
     czi = CziFile(czi_path)
     calibration = get_calibration(czi.meta)
+    channel_names = czi_channel_names(czi.meta)
     dims: str = czi.dims
     shape = czi.get_dims_shape()
     logger.info("File dimensions: %s; shapes: %s", dims, shape)
@@ -679,6 +977,7 @@ def process_czi(czi_file: Pathlike, export_params: ExportParams) -> None:
         if scene_id in skipped:
             continue
         entry = _shape_for_scene(shape, scene_id, dims)
+        scene_channel_names = _czi_scene_channel_names(channel_names, entry, dims)
         if _is_mosaic_scene(czi, entry):
             logger.info("Processing mosaic scene %d.", scene_id)
             img = read_czi_mosaic_scene(czi, scene_id, dims, entry)
@@ -686,7 +985,14 @@ def process_czi(czi_file: Pathlike, export_params: ExportParams) -> None:
             logger.info("Processing scene %d.", scene_id)
             img = read_czi_scene(czi, scene_id)
         logger.info("Assembled scene %d with shape %s.", scene_id, img.shape)
-        write_tiff(destination, img, "TZCYX", calibration, export_params)
+        write_tiff(
+            destination,
+            img,
+            "TZCYX",
+            calibration,
+            export_params,
+            channel_names=scene_channel_names,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -730,6 +1036,37 @@ def lif_calibration(scale: Sequence | None) -> Calibration:
         pixel_size_y_um=_lif_scale_to_size(scale_y),
         z_step_um=_lif_scale_to_size(scale_z),
     )
+
+
+def _lif_scale_to_interval(value: object) -> float | None:
+    """Convert a readlif time scale (frames per second) to seconds per frame."""
+    if value is None:
+        return None
+    try:
+        frames_per_second = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        logger.warning("Ignoring malformed LIF time scale %r.", value)
+        return None
+    if not np.isfinite(frames_per_second) or frames_per_second <= 0:
+        logger.warning("Ignoring non-positive or non-finite LIF time scale %r.", value)
+        return None
+    interval = 1.0 / frames_per_second
+    if not np.isfinite(interval) or interval <= 0:
+        logger.warning("Ignoring non-positive or non-finite LIF time scale %r.", value)
+        return None
+    return interval
+
+
+def lif_frame_interval_s(scale: Sequence | None) -> float | None:
+    """Return the LIF frame interval in seconds from a readlif scale tuple."""
+    if scale is None:
+        return None
+    try:
+        scale_x, scale_y, scale_z, scale_t = scale
+    except (TypeError, ValueError):
+        return None
+    del scale_x, scale_y, scale_z
+    return _lif_scale_to_interval(scale_t)
 
 
 def _truncate_filename_part(value: str, limit: int) -> str:
@@ -805,6 +1142,10 @@ def process_lif(lif_path: Pathlike, export_params: ExportParams) -> None:
             if size < 1:
                 raise ValueError(f"LIF image {image.name!r} has invalid {name} size {size}.")
         calibration = lif_calibration(image.scale)
+        if n_t > 1:
+            frame_interval_s = lif_frame_interval_s(image.scale)
+            if frame_interval_s is not None:
+                calibration = replace(calibration, frame_interval_s=frame_interval_s)
 
         first = np.asarray(image.get_frame(z=0, t=0, c=0))
         if first.ndim != 2:

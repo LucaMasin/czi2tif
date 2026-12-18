@@ -384,6 +384,60 @@ class TestWriteTiff:
         _, _, ij, _ = _read_back(out)
         assert "finterval" not in ij
 
+    @pytest.mark.parametrize("names", [["DAPI", "GFP"], ("DAPI", "GFP")])
+    def test_channel_names_written_as_imagej_labels(self, tmp_path, names):
+        params = ExportParams(output_dir=tmp_path, bit_depth=16)
+        out = write_tiff(
+            tmp_path / "channels.tif",
+            np.zeros((2, 2, 2, 4, 5), dtype=np.uint16),
+            "TZCYX",
+            Calibration(),
+            params,
+            channel_names=names,
+        )
+        _, _, ij, _ = _read_back(out)
+        assert ij["Labels"] == ["DAPI", "GFP"]
+
+    def test_channel_names_omitted_for_rgb_output(self, tmp_path):
+        params = ExportParams(output_dir=tmp_path)
+        out = write_tiff(
+            tmp_path / "rgb.tif",
+            np.zeros((4, 5, 3), dtype=np.uint8),
+            "YXS",
+            Calibration(),
+            params,
+            channel_names=["Red", "Green", "Blue"],
+        )
+        _, _, ij, _ = _read_back(out)
+        assert "Labels" not in ij
+
+    def test_channel_names_omitted_for_single_channel_output(self, tmp_path):
+        params = ExportParams(output_dir=tmp_path, bit_depth=16)
+        out = write_tiff(
+            tmp_path / "single.tif",
+            np.zeros((1, 1, 1, 4, 5), dtype=np.uint16),
+            "TZCYX",
+            Calibration(),
+            params,
+            channel_names=["DAPI"],
+        )
+        _, _, ij, _ = _read_back(out)
+        assert "Labels" not in ij
+
+    @pytest.mark.parametrize("names", [["DAPI"], ["DAPI", ""], ["DAPI", None]])
+    def test_invalid_channel_names_omitted(self, tmp_path, names):
+        params = ExportParams(output_dir=tmp_path, bit_depth=16)
+        out = write_tiff(
+            tmp_path / "badlabels.tif",
+            np.zeros((1, 1, 2, 4, 5), dtype=np.uint16),
+            "TZCYX",
+            Calibration(),
+            params,
+            channel_names=names,
+        )
+        _, _, ij, _ = _read_back(out)
+        assert "Labels" not in ij
+
     def test_unknown_calibration_omitted_not_fabricated(self, tmp_path):
         params = ExportParams(output_dir=tmp_path, bit_depth=16)
         out = write_tiff(
