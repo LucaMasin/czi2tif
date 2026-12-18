@@ -349,6 +349,12 @@ class TestCli:
             result = CliRunner().invoke(main, [str(tmp_path / "a.czi"), "-v"])
         assert result.exit_code != 0
 
+    def test_help_describes_source_depth_default(self):
+        result = CliRunner().invoke(main, ["--help"])
+        assert result.exit_code == 0
+        text = " ".join(result.output.split())
+        assert "Defaults to the source depth when it is uint8, uint16, or float32" in text
+
 
 class TestEntryPoints:
     def test_module_entrypoint_help(self):

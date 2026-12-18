@@ -13,12 +13,12 @@
 | `-v, --verbose` | Enable debug logging. |
 | `-q, --quiet` | Suppress console logging (an explicit --log-file still receives logs). |
 | `--log-file PATH` | Write logs to this file in addition to/instead of the console. |
-| `-b, --bit-depth [8\|16\|32]` | Bit depth for output TIF files. Defaults to 16 for grayscale and source depth for RGB. |
+| `-b, --bit-depth [8\|16\|32]` | Bit depth for output TIF files. Defaults to the source depth when it is uint8, uint16, or float32; other source dtypes need an explicit value. |
 | `--overwrite` | Allow replacing existing TIFF outputs (default: refuse). |
 | `--skip-existing` | Skip outputs that already exist instead of failing (not with --overwrite). |
 | `--help` | Show this message and exit |
 
-When `--bit-depth` is omitted, grayscale output uses 16 bits. RGB output keeps the source depth when it is uint8, uint16, or float32. An explicit bit depth applies to both grayscale and RGB data.
+When `--bit-depth` is omitted, output keeps the source depth when it is uint8, uint16, or float32 for grayscale and RGB data alike. Boolean sources become uint8. Other source dtypes fail without an explicit bit depth. An explicit bit depth applies to both grayscale and RGB data, uses the same lossless conversion rule, and logs one warning per written file when it changes the depth.
 
 ## Examples
 

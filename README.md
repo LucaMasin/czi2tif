@@ -10,7 +10,7 @@ Convert CZI, LIF, and ND2 microscopy files to ImageJ-compatible TIFF with physic
 - Converts CZI, LIF, and ND2 files to TIFF with spatial calibration.
 - Exports 8-bit, 16-bit, and 32-bit float output while preserving pixel values.
 - Supports RGB images from stereo microscope colour cameras, with BGR to RGB conversion for ND2 files.
-- Keeps source depth for RGB output by default and uses 16-bit default output for grayscale data.
+- Keeps native uint8, uint16, or float32 source depth by default for grayscale and RGB output.
 - Handles multiple scenes, positions, Z-stacks, channels, time series, and CZI mosaics.
 - Processes directories with recursive traversal, name filtering, collision checks, and resumable runs.
 - Writes logs to standard error or a file and refuses overwrites by default.
@@ -55,7 +55,7 @@ czi2tif /path/to/data -r -q --log-file conversion.log
 | `-v, --verbose` | Enable debug logging. |
 | `-q, --quiet` | Suppress console logging (an explicit --log-file still receives logs). |
 | `--log-file PATH` | Write logs to this file in addition to/instead of the console. |
-| `-b, --bit-depth [8\|16\|32]` | Bit depth for output TIF files. Defaults to 16 for grayscale and source depth for RGB. |
+| `-b, --bit-depth [8\|16\|32]` | Bit depth for output TIF files. Defaults to the source depth when it is uint8, uint16, or float32; other source dtypes need an explicit value. |
 | `--overwrite` | Allow replacing existing TIFF outputs (default: refuse). |
 | `--skip-existing` | Skip outputs that already exist instead of failing (not with --overwrite). |
 | `--help` | Show this message and exit |

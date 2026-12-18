@@ -35,8 +35,7 @@ _DROPPABLE_SINGLETON_DIMS = frozenset({"S", "M", "A"})
 # Explicit samples dimensions accepted for the RGB export path.
 _RGB_SAMPLE_LABELS = frozenset({"S", "A"})
 _RGB_SAMPLE_SIZES = (3, 4)
-_RGB_SOURCE_DTYPES = frozenset({np.dtype("uint8"), np.dtype("uint16"), np.dtype("float32")})
-_DEFAULT_GRAYSCALE_BIT_DEPTH = 16
+_NATIVE_SOURCE_DTYPES = frozenset({np.dtype("uint8"), np.dtype("uint16"), np.dtype("float32")})
 _IMAGEJ_UNIT = "micron"
 # ImageJ/Fiji reads X/Y physical calibration from the standard TIFF
 # resolution tags; with RESUNIT.MICROMETER the resolution values are pixels
@@ -56,8 +55,9 @@ _MAX_NAME_LENGTH = 120
 class ExportParams:
     """Validated settings for TIFF export.
 
-    ``bit_depth`` ``None`` uses 16 bits for grayscale data and keeps the
-    source dtype for RGB data when it is uint8, uint16, or float32.
+    ``bit_depth`` ``None`` keeps the native source dtype for grayscale and RGB
+    data when it is uint8, uint16, or float32; bool sources become uint8.
+    Other source dtypes require an explicit bit depth.
     """
 
     output_dir: Path
@@ -241,18 +241,66 @@ def _is_rgb_axes(axes: str) -> bool:
     return axes.endswith("S")
 
 
-def _prepare_export_dtype(array: np.ndarray, axes: str, bit_depth: Optional[int]) -> np.ndarray:
-    if bit_depth is not None:
-        return convert_dtype(array, bit_depth)
-    if _is_rgb_axes(axes):
-        if array.dtype not in _RGB_SOURCE_DTYPES:
-            raise ValueError(
-                f"Unsupported RGB source dtype {array.dtype}: without an explicit bit depth, "
-                "RGB output keeps the source dtype only for uint8, uint16, and float32. "
-                "Pass --bit-depth 8, 16, or 32 to convert."
+def _warn_bit_depth_change(source: np.dtype, target: np.dtype, bit_depth: int) -> None:
+    """Warn once when an explicit bit depth changes the stored dtype."""
+    if source == target:
+        return
+    if target.kind == "f" and source.kind in ("b", "i", "u"):
+        if target.itemsize > source.itemsize:
+            factor = target.itemsize // source.itemsize
+            logger.warning(
+                "Explicit bit depth %d converts %s to %s: the file grows by a factor of %d "
+                "and adds no information; the conversion from integers is exact.",
+                bit_depth,
+                source,
+                target,
+                factor,
             )
+        else:
+            logger.warning(
+                "Explicit bit depth %d converts %s to %s: the conversion from integers is exact.",
+                bit_depth,
+                source,
+                target,
+            )
+        return
+    if target.itemsize > source.itemsize:
+        factor = target.itemsize // source.itemsize
+        logger.warning(
+            "Explicit bit depth %d widens %s to %s: the file grows by a factor of %d "
+            "and adds no information.",
+            bit_depth,
+            source,
+            target,
+            factor,
+        )
+    elif target.itemsize < source.itemsize:
+        logger.warning(
+            "Explicit bit depth %d narrows %s to %s: allowed because all values fit.",
+            bit_depth,
+            source,
+            target,
+        )
+
+
+def _prepare_export_dtype(array: np.ndarray, bit_depth: Optional[int]) -> np.ndarray:
+    if bit_depth is not None:
+        converted = convert_dtype(array, bit_depth)
+        _warn_bit_depth_change(array.dtype, converted.dtype, bit_depth)
+        return converted
+    if array.dtype == np.dtype("bool"):
+        return convert_dtype(array, 8)
+    if array.dtype in _NATIVE_SOURCE_DTYPES:
         return array
-    return convert_dtype(array, _DEFAULT_GRAYSCALE_BIT_DEPTH)
+    if array.dtype.kind in ("i", "u", "f"):
+        raise ValueError(
+            f"Unsupported source dtype {array.dtype}: without an explicit bit depth, "
+            "output keeps the source dtype only for uint8, uint16, and float32. "
+            "Pass --bit-depth 32 to convert explicitly."
+        )
+    raise ValueError(
+        f"Cannot export dtype {array.dtype}: only real numeric pixel data is supported."
+    )
 
 
 def convert_dtype(array: np.ndarray, bit_depth: int) -> np.ndarray:
@@ -499,7 +547,7 @@ def write_tiff(
         return destination
 
     normalized, normalized_axes = normalize_axes(np.asarray(array), axes)
-    converted = _prepare_export_dtype(normalized, normalized_axes, params.bit_depth)
+    converted = _prepare_export_dtype(normalized, params.bit_depth)
     metadata, resolution, resolution_unit = _tiff_metadata(normalized_axes, calibration, converted)
     labels = _channel_labels(normalized_axes, converted, channel_names)
     if labels is not None:

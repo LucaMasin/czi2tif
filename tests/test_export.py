@@ -1,5 +1,6 @@
 """Tests for the single TIFF export boundary (czi2tif.export)."""
 
+import logging
 import os
 import stat
 from pathlib import Path
@@ -23,6 +24,14 @@ from czi2tif.export import (
 def _read_back(path):
     with TiffFile(path) as tf:
         return tf.asarray(), tf.series[0].axes, tf.imagej_metadata, tf.pages[0]
+
+
+def _czi2tif_warnings(caplog):
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.WARNING and record.name.startswith("czi2tif")
+    ]
 
 
 class TestExportParams:
@@ -212,6 +221,77 @@ class TestConvertDtype:
             convert_dtype(np.zeros(4, dtype=np.uint8), 24)
 
 
+class TestBitDepthWarnings:
+    @pytest.mark.parametrize(
+        ("source_dtype", "bit_depth", "target_name", "factor"),
+        [
+            (np.uint8, 16, "uint16", 2),
+            (np.uint8, 32, "float32", 4),
+            (np.uint16, 32, "float32", 2),
+        ],
+    )
+    def test_explicit_widening_warns_once_per_file(
+        self, tmp_path, caplog, source_dtype, bit_depth, target_name, factor
+    ):
+        caplog.set_level(logging.WARNING, logger="czi2tif")
+        # Several time points: the warning belongs to the file, not each plane.
+        arr = np.zeros((8, 3, 4), dtype=source_dtype)
+        out = write_tiff(
+            tmp_path / "wide.tif",
+            arr,
+            "TYX",
+            Calibration(),
+            ExportParams(output_dir=tmp_path, bit_depth=bit_depth),
+        )
+        data, _, _, _ = _read_back(out)
+        assert data.dtype == np.dtype(target_name)
+        messages = _czi2tif_warnings(caplog)
+        assert len(messages) == 1
+        assert f"factor of {factor}" in messages[0]
+        assert "adds no information" in messages[0]
+        if target_name == "float32":
+            assert "exact" in messages[0]
+
+    def test_explicit_lossless_narrowing_warns_values_fit(self, tmp_path, caplog):
+        caplog.set_level(logging.WARNING, logger="czi2tif")
+        arr = np.arange(12, dtype=np.uint16).reshape(3, 4)
+        out = write_tiff(
+            tmp_path / "narrow.tif",
+            arr,
+            "YX",
+            Calibration(),
+            ExportParams(output_dir=tmp_path, bit_depth=8),
+        )
+        data, _, _, _ = _read_back(out)
+        assert data.dtype == np.uint8
+        messages = _czi2tif_warnings(caplog)
+        assert len(messages) == 1
+        assert "allowed because all values fit" in messages[0]
+
+    def test_explicit_matching_bit_depth_does_not_warn(self, tmp_path, caplog):
+        caplog.set_level(logging.WARNING, logger="czi2tif")
+        write_tiff(
+            tmp_path / "same.tif",
+            np.zeros((3, 4), dtype=np.uint16),
+            "YX",
+            Calibration(),
+            ExportParams(output_dir=tmp_path, bit_depth=16),
+        )
+        assert _czi2tif_warnings(caplog) == []
+
+    @pytest.mark.parametrize("dtype", [np.uint8, np.uint16, np.float32])
+    def test_default_native_depth_does_not_warn(self, tmp_path, caplog, dtype):
+        caplog.set_level(logging.WARNING, logger="czi2tif")
+        write_tiff(
+            tmp_path / "native.tif",
+            np.zeros((3, 4), dtype=dtype),
+            "YX",
+            Calibration(),
+            ExportParams(output_dir=tmp_path),
+        )
+        assert _czi2tif_warnings(caplog) == []
+
+
 class TestWriteTiff:
     def test_round_trip_values_dtype_axes(self, tmp_path):
         params = ExportParams(output_dir=tmp_path, bit_depth=16)
@@ -280,8 +360,10 @@ class TestWriteTiff:
     def test_rgb_default_unsupported_source_dtype_rejected(self, tmp_path, dtype):
         params = ExportParams(output_dir=tmp_path)
         arr = np.zeros((4, 5, 3), dtype=dtype)
-        with pytest.raises(ValueError, match="RGB source dtype"):
+        with pytest.raises(ValueError, match="Unsupported source dtype") as excinfo:
             write_tiff(tmp_path / "rgb.tif", arr, "YXS", Calibration(), params)
+        assert np.dtype(dtype).name in str(excinfo.value)
+        assert "--bit-depth 32" in str(excinfo.value)
         assert list(tmp_path.iterdir()) == []
 
     def test_rgb_explicit_bit_depth_applies_lossless_conversion(self, tmp_path):
@@ -303,10 +385,11 @@ class TestWriteTiff:
         assert page.tags["XResolution"].value == (2, 1)
         assert int(page.tags["ResolutionUnit"].value) == 5
 
-    def test_default_bit_depth_grayscale_is_16(self, tmp_path):
-        arr = np.arange(3 * 4, dtype=np.uint8).reshape(3, 4)
+    @pytest.mark.parametrize("dtype", [np.uint8, np.uint16, np.float32])
+    def test_default_bit_depth_preserves_grayscale_source_dtype(self, tmp_path, dtype):
+        arr = np.arange(12, dtype=dtype).reshape(3, 4)
         out = write_tiff(
-            tmp_path / "gray.tif",
+            tmp_path / f"gray_{np.dtype(dtype).name}.tif",
             arr,
             "YX",
             Calibration(),
@@ -314,8 +397,54 @@ class TestWriteTiff:
         )
         data, axes, _, _ = _read_back(out)
         assert axes == "YX"
-        assert data.dtype == np.uint16
+        assert data.dtype == dtype
         assert np.array_equal(data, arr)
+
+    @pytest.mark.parametrize(("axes", "shape"), [("YX", (2, 3)), ("YXS", (2, 3, 3))])
+    def test_default_bit_depth_bool_becomes_uint8(self, tmp_path, axes, shape):
+        arr = (np.arange(np.prod(shape)) % 2 == 0).reshape(shape)
+        out = write_tiff(
+            tmp_path / f"bool_{axes}.tif",
+            arr,
+            axes,
+            Calibration(),
+            ExportParams(output_dir=tmp_path),
+        )
+        data, out_axes, _, _ = _read_back(out)
+        assert out_axes == axes
+        assert data.dtype == np.uint8
+        assert np.array_equal(data, arr.astype(np.uint8))
+
+    @pytest.mark.parametrize(
+        "dtype",
+        [np.int8, np.int16, np.uint32, np.int64, np.uint64, np.float16, np.float64],
+    )
+    def test_default_bit_depth_unsupported_source_dtype_rejected(self, tmp_path, dtype):
+        arr = np.zeros((3, 4), dtype=dtype)
+        with pytest.raises(ValueError, match="Unsupported source dtype") as excinfo:
+            write_tiff(
+                tmp_path / "unsupported.tif",
+                arr,
+                "YX",
+                Calibration(),
+                ExportParams(output_dir=tmp_path),
+            )
+        message = str(excinfo.value)
+        assert np.dtype(dtype).name in message
+        assert "--bit-depth 32" in message
+        assert list(tmp_path.iterdir()) == []
+
+    def test_default_bit_depth_non_numeric_source_dtype_rejected(self, tmp_path):
+        arr = np.zeros((3, 4), dtype=np.complex64)
+        with pytest.raises(ValueError, match="only real numeric"):
+            write_tiff(
+                tmp_path / "complex.tif",
+                arr,
+                "YX",
+                Calibration(),
+                ExportParams(output_dir=tmp_path),
+            )
+        assert list(tmp_path.iterdir()) == []
 
     def test_distinct_anisotropic_calibration(self, tmp_path):
         params = ExportParams(output_dir=tmp_path, bit_depth=16)

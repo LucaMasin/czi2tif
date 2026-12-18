@@ -26,7 +26,9 @@ Grayscale multi-channel output writes source channel names as ImageJ `Labels` wh
 | 16 | uint16 |
 | 32 | float32 |
 
-When `--bit-depth` is omitted, grayscale output defaults to 16. RGB output keeps the source depth when it is uint8, uint16, or float32. Other RGB source depths fail until an explicit bit depth is passed. An explicit `--bit-depth` applies to both grayscale and RGB data.
+When `--bit-depth` is omitted, output keeps the native source depth when it is uint8, uint16, or float32 for grayscale and RGB data alike. Boolean sources become uint8. Other numeric source dtypes fail with an error that names the dtype and suggests `--bit-depth 32`. An explicit `--bit-depth` applies to both grayscale and RGB data.
+
+An explicit `--bit-depth` logs one warning per written file when it changes the depth. Widening reports the file growth factor and notes that it adds no information. Integer conversion to float32 is reported as exact. Lossless narrowing is reported as allowed because the values fit.
 
 Pixel values are preserved exactly, with no implicit contrast normalization or rescaling. A conversion fails instead of changing pixel values. Integer narrowing that would clip or wrap fails. Floating-point input only targets 32-bit float output. Any conversion that cannot represent every source value fails with an error.
 

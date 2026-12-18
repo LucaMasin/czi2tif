@@ -1,5 +1,6 @@
 """Pipeline tests: reader fakes -> real TIFF writer -> real TIFF reader."""
 
+import logging
 import xml.etree.ElementTree as ET
 from collections import namedtuple
 from unittest.mock import patch
@@ -121,10 +122,28 @@ class TestPipelines:
         with patch("czi2tif.read.CziFile", return_value=FakeCzi()):
             result = CliRunner().invoke(main, [str(src), "-o", str(out), "--bit-depth", "32"])
         assert result.exit_code == 0, result.output
+        assert "grows by a factor of 2" in result.output
+        assert "exact" in result.output
         produced = sorted(out.glob("*.tif"))
         assert [p.name for p in produced] == ["exp_0.tif", "exp_1.tif"]
         with TiffFile(produced[0]) as tf:
             assert tf.asarray().dtype == np.float32
+
+    def test_explicit_bit_depth_warning_logged_once_per_written_file(self, tmp_path, caplog):
+        caplog.set_level(logging.WARNING, logger="czi2tif")
+        src = tmp_path / "exp.czi"
+        src.touch()
+        out = tmp_path / "out"
+        with patch("czi2tif.read.CziFile", return_value=FakeCzi()):
+            process_file(src, ExportParams(output_dir=out, bit_depth=32))
+        messages = [
+            record.getMessage()
+            for record in caplog.records
+            if record.levelno == logging.WARNING and record.name.startswith("czi2tif")
+        ]
+        assert len(messages) == 2
+        assert all("factor of 2" in message for message in messages)
+        assert all("exact" in message for message in messages)
 
     def test_cli_end_to_end_8bit_with_fitting_values(self, tmp_path):
         src = tmp_path / "tiny.czi"

@@ -91,7 +91,10 @@ def find_output_collisions(jobs: List[Tuple[Path, Path]]) -> List[List[Path]]:
     "-bd",
     type=click.Choice(["8", "16", "32"]),
     default=None,
-    help="Bit depth for output TIF files. Defaults to 16 for grayscale and source depth for RGB.",
+    help=(
+        "Bit depth for output TIF files. Defaults to the source depth when it is "
+        "uint8, uint16, or float32; other source dtypes need an explicit value."
+    ),
 )
 @click.option(
     "--overwrite",

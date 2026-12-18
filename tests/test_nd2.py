@@ -1,5 +1,6 @@
 """Tests for czi2tif.nd2_reader using deterministic ND2 fakes."""
 
+import logging
 import os
 import xml.etree.ElementTree as ET
 from collections import namedtuple
@@ -89,6 +90,14 @@ def _channel_metadata(*names):
     return SimpleNamespace(
         channels=[SimpleNamespace(channel=SimpleNamespace(name=name)) for name in names]
     )
+
+
+def _czi2tif_warnings(caplog):
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.WARNING and record.name.startswith("czi2tif")
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -425,7 +434,8 @@ class TestNd2Rgb:
             assert tf.series[0].shape == (4, 5, 4)
             assert np.array_equal(tf.asarray(), data[..., [2, 1, 0, 3]])
 
-    def test_rgb_explicit_bit_depth_converts_and_writes_rgb_tags(self, tmp_path):
+    def test_rgb_explicit_bit_depth_converts_and_writes_rgb_tags(self, tmp_path, caplog):
+        caplog.set_level(logging.WARNING, logger="czi2tif")
         data = self._bgr_data()
         fake = FakeND2File(
             {"Y": 4, "X": 6, "S": 3},
@@ -444,13 +454,19 @@ class TestNd2Rgb:
             assert page.planarconfig == 1
             assert page.tags["XResolution"].value == (2, 1)
             assert int(page.tags["ResolutionUnit"].value) == 5
+        messages = _czi2tif_warnings(caplog)
+        assert len(messages) == 1
+        assert "factor of 2" in messages[0]
+        assert "adds no information" in messages[0]
 
     def test_rgb_unsupported_source_dtype_rejected_without_explicit_depth(self, tmp_path):
         sizes = {"Y": 4, "X": 6, "S": 3}
         data = np.zeros((4, 6, 3), dtype=np.int16)
         fake = FakeND2File(sizes, data, is_rgb=True)
-        with pytest.raises(ValueError, match="RGB source dtype"):
+        with pytest.raises(ValueError, match="Unsupported source dtype") as excinfo:
             _run_nd2(fake, tmp_path)
+        assert "int16" in str(excinfo.value)
+        assert "--bit-depth 32" in str(excinfo.value)
         assert fake.closed is True
         assert list(tmp_path.iterdir()) == []
 
