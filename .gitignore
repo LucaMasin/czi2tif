@@ -17,3 +17,5 @@ test_output
 .coverage.*
 coverage.xml
 htmlcov/
+# Editor settings
+.vscode/

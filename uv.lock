@@ -230,9 +230,9 @@ requires-dist = [
     { name = "aicspylibczi", specifier = ">=3.3.1" },
     { name = "click", specifier = ">=8.2.1" },
     { name = "nd2", specifier = ">=0.12.1" },
-    { name = "numpy", specifier = ">=2.3.0" },
+    { name = "numpy", specifier = ">=2.0.0" },
     { name = "readlif", specifier = ">=0.6.6" },
-    { name = "tifffile", specifier = "==2025.1.10" },
+    { name = "tifffile", specifier = ">=2024.4.24" },
 ]
 
 [package.metadata.requires-dev]

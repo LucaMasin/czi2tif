@@ -1,6 +1,6 @@
 # Installation
 
-Requires Python 3.11 or newer. uv and pip install the package with all dependencies.
+Requires Python 3.11 or newer. The package is not published on PyPI. Install it from the git repository with uv or pip.
 
 ## With uv
 
@@ -23,13 +23,13 @@ Windows package managers also distribute uv. Scoop uses `scoop install main/uv`,
 Install the tool globally:
 
 ```bash
-uv tool install czi2tif
+uv tool install git+https://github.com/LucaMasin/czi2tif
 ```
 
 Run without installing:
 
 ```bash
-uvx czi2tif --help
+uvx --from git+https://github.com/LucaMasin/czi2tif czi2tif --help
 ```
 
 Run from a cloned repository:
@@ -43,7 +43,7 @@ uv run czi2tif --help
 ## With pip
 
 ```bash
-pip install czi2tif
+pip install git+https://github.com/LucaMasin/czi2tif
 ```
 
 ## Conda with uv

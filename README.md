@@ -17,10 +17,18 @@ Convert CZI, LIF, and ND2 microscopy files to ImageJ-compatible TIFF with physic
 
 ## Installation
 
+The package is not published on PyPI. Install it from the git repository:
+
 ```bash
-uv tool install czi2tif
+uv tool install git+https://github.com/LucaMasin/czi2tif
 # or
-pip install czi2tif
+pip install git+https://github.com/LucaMasin/czi2tif
+```
+
+Run without installing:
+
+```bash
+uvx --from git+https://github.com/LucaMasin/czi2tif czi2tif --help
 ```
 
 Requires Python 3.11 or newer. See [installation](docs/installation.md) for uv setup, pip, and restricted environments.
@@ -41,15 +49,15 @@ czi2tif /path/to/data -r -q --log-file conversion.log
 | Option | Description |
 | --- | --- |
 | `INPUT` | CZI, LIF, or ND2 file or directory |
-| `-o, --output PATH` | Output directory. Defaults to a `tif` directory beside a file input or inside a directory input |
-| `-r, --recursive` | Convert files in subdirectories. The input must be a directory |
-| `-m, --match TEXT` | Convert only files whose name contains this case-sensitive substring |
-| `-v, --verbose` | Enable debug logging |
-| `-q, --quiet` | Suppress console logging. An explicit `--log-file` still receives logs |
-| `--log-file PATH` | Write logs to this file in addition to or instead of the console |
-| `-bd, --bit-depth [8\|16\|32]` | Output bit depth. Defaults to 16 for grayscale and source depth for RGB |
-| `--overwrite` | Replace existing TIFF outputs. The default refuses to overwrite. Cannot be used with `--skip-existing` |
-| `--skip-existing` | Skip outputs that already exist. Cannot be used with `--overwrite` |
+| `-o, --output PATH` | Output directory (default: ./tif next to the input). |
+| `-r, --recursive` | Convert files in subdirectories too (input must be a directory). |
+| `-m, --match TEXT` | Only convert files whose name contains this substring (case-sensitive). |
+| `-v, --verbose` | Enable debug logging. |
+| `-q, --quiet` | Suppress console logging (an explicit --log-file still receives logs). |
+| `--log-file PATH` | Write logs to this file in addition to/instead of the console. |
+| `-bd, --bit-depth [8\|16\|32]` | Bit depth for output TIF files. Defaults to 16 for grayscale and source depth for RGB. |
+| `--overwrite` | Allow replacing existing TIFF outputs (default: refuse). |
+| `--skip-existing` | Skip outputs that already exist instead of failing (not with --overwrite). |
 | `--help` | Show this message and exit |
 
 ## Documentation

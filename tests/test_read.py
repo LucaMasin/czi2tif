@@ -39,9 +39,14 @@ class FakeBBox:
 class FakeCzi:
     """Deterministic stand-in for aicspylibczi.CziFile.
 
-    planes maps (scene, t, z, c) coordinates to 2D arrays. Mosaic planes maps
-    (scene, t, z, c) to 2D arrays; every read_mosaic call is recorded.
+    planes maps (scene, t, z, c) coordinates to 2D arrays. Omitted T/Z/C
+    constraints read the whole range, matching aicspylibczi's multi-plane
+    read_image; multi-plane reads of mixed dtypes fail like inconsistent
+    PixelTypes. Mosaic planes maps (scene, t, z, c) to 2D arrays; every
+    read_mosaic call is recorded.
     """
+
+    _COORD_INDEX = {"S": 0, "T": 1, "Z": 2, "C": 3}
 
     def __init__(
         self,
@@ -53,6 +58,8 @@ class FakeCzi:
         whole_bbox=None,
         meta=None,
         is_mosaic_flag=None,
+        read_dim_order=None,
+        batch_reads=True,
     ):
         self._dims = dims
         self._shape = shape
@@ -62,6 +69,9 @@ class FakeCzi:
         self._whole_bbox = whole_bbox
         self.meta = meta if meta is not None else ET.fromstring("<root/>")
         self.mosaic_calls = []
+        self.read_image_calls = []
+        self._read_dim_order = read_dim_order
+        self._batch_reads = batch_reads
         if is_mosaic_flag is not None:
             self.is_mosaic = lambda: is_mosaic_flag
 
@@ -73,15 +83,62 @@ class FakeCzi:
         return self._shape
 
     def read_image(self, **kwargs):
-        key = (kwargs.get("S", 0), kwargs.get("T", 0), kwargs.get("Z", 0), kwargs.get("C", 0))
-        plane = self._planes[key]
-        labels, sizes = [], []
-        for dim in ("S", "T", "C", "Z"):
-            if dim in self._dims:
-                labels.append((dim, 1))
-                sizes.append(1)
-        labels += [("Y", plane.shape[0]), ("X", plane.shape[1])]
-        return plane.reshape(sizes + [plane.shape[0], plane.shape[1]]), labels
+        self.read_image_calls.append(dict(kwargs))
+        constraints = {dim: value for dim, value in kwargs.items() if dim in self._COORD_INDEX}
+        keys = [
+            key
+            for key in self._planes
+            if all(key[self._COORD_INDEX[dim]] == value for dim, value in constraints.items())
+        ]
+        if not keys:
+            raise KeyError(f"No matching planes for {kwargs!r}")
+        if len(keys) > 1 and not self._batch_reads:
+            raise RuntimeError("FakeCzi multi-plane read disabled")
+        dtypes = {np.asarray(self._planes[key]).dtype for key in keys}
+        if len(dtypes) > 1:
+            raise RuntimeError("Selected subblocks have inconsistent PixelTypes.")
+
+        if self._read_dim_order is not None:
+            labels = list(self._read_dim_order)
+        else:
+            labels = [dim for dim in ("S", "T", "C", "Z") if dim in self._dims]
+            labels += ["Y", "X"]
+
+        first = np.asarray(self._planes[keys[0]])
+        coordinate_values = {}
+        shape = []
+        for label in labels:
+            if label in self._COORD_INDEX:
+                index = self._COORD_INDEX[label]
+                values = sorted({key[index] for key in keys})
+                coordinate_values[label] = values
+                shape.append(len(values))
+            elif label == "Y":
+                shape.append(first.shape[0])
+            elif label == "X":
+                shape.append(first.shape[1])
+            else:
+                raise ValueError(f"Unsupported fake dimension label {label!r}")
+
+        array = np.empty(tuple(shape), dtype=first.dtype)
+        spatial_order = [label for label in labels if label in ("Y", "X")]
+        for key in keys:
+            plane = np.asarray(self._planes[key])
+            if plane.shape != first.shape:
+                raise ValueError("Inconsistent plane shape in fake CZI.")
+            if spatial_order == ["X", "Y"]:
+                value = plane.T
+            else:
+                value = plane
+            index = []
+            for label in labels:
+                if label in self._COORD_INDEX:
+                    axis = self._COORD_INDEX[label]
+                    index.append(coordinate_values[label].index(key[axis]))
+                else:
+                    index.append(slice(None))
+            array[tuple(index)] = value
+        return array, list(zip(labels, shape))
 
     def read_mosaic(self, region=None, scale_factor=1, **kwargs):
         self.mosaic_calls.append({"region": region, **kwargs})
@@ -245,6 +302,60 @@ class TestReadCziScene:
         out = read_czi_scene(fake, 0)
         assert out.shape == (2, 3, 2, Y, X)
         assert np.array_equal(out[1, 2, 1], planes[(0, 1, 2, 1)])
+        assert fake.read_image_calls == [{}]
+
+    def test_batch_read_matches_per_plane_path(self):
+        planes = _sczt_planes([1], range(1, 3), range(2, 4), range(2, 4))
+        shape = [{"S": (1, 2), "T": (1, 3), "C": (2, 4), "Z": (2, 4)}]
+        batch_fake = FakeCzi("STCZYX", shape, planes)
+        per_plane_fake = FakeCzi("STCZYX", shape, planes, batch_reads=False)
+        batch_out = read_czi_scene(batch_fake, 1)
+        plane_out = read_czi_scene(per_plane_fake, 1)
+        assert batch_out.shape == plane_out.shape == (2, 2, 2, Y, X)
+        assert batch_out.dtype == plane_out.dtype
+        assert np.array_equal(batch_out, plane_out)
+        assert len(batch_fake.read_image_calls) == 1
+        assert len(per_plane_fake.read_image_calls) == 1 + 2 * 2 * 2
+
+    def test_returned_dimension_order_drives_batch_assembly(self):
+        planes = _sczt_planes([0], range(2), range(3), range(2))
+        fake = FakeCzi(
+            "TCZYX",
+            [{"T": (0, 2), "C": (0, 2), "Z": (0, 3)}],
+            planes,
+            read_dim_order=["C", "X", "Y", "T", "Z"],
+        )
+        out = read_czi_scene(fake, 0)
+        assert out.shape == (2, 3, 2, Y, X)
+        for t in range(2):
+            for z in range(3):
+                for c in range(2):
+                    assert np.array_equal(out[t, z, c], planes[(0, t, z, c)])
+
+    def test_sparse_missing_plane_rejected(self):
+        planes = {(0, 0, 0, 0): _plane(1), (0, 0, 2, 0): _plane(2)}
+        fake = FakeCzi("CZYX", [{"C": (0, 1), "Z": (0, 3)}], planes)
+        with pytest.raises(KeyError, match="No matching planes"):
+            read_czi_scene(fake, 0)
+
+    def test_unexpected_batch_dims_fall_back_to_per_plane(self):
+        planes = _sczt_planes([0], range(1), range(2), range(1))
+
+        class UnexpectedDimsCzi(FakeCzi):
+            def read_image(self, **kwargs):
+                if "Z" not in kwargs:
+                    self.read_image_calls.append(dict(kwargs))
+                    return (
+                        np.zeros((3, Y, X), dtype=np.uint16),
+                        [("Z", 3), ("Y", Y), ("X", X)],
+                    )
+                return super().read_image(**kwargs)
+
+        fake = UnexpectedDimsCzi("CZYX", [{"C": (0, 1), "Z": (0, 2)}], planes)
+        out = read_czi_scene(fake, 0)
+        assert out.shape == (1, 2, 1, Y, X)
+        assert np.array_equal(out[0, 1, 0], planes[(0, 0, 1, 0)])
+        assert len(fake.read_image_calls) == 1 + 2
 
     def test_no_s_z_c_dimensions(self):
         fake = FakeCzi("YX", [{}], {(0, 0, 0, 0): _plane(5)})
@@ -642,7 +753,7 @@ class TestProcessFile:
         fake = FakeCzi("YX", [{}], {(0, 0, 0, 0): _plane(1)})
         params = ExportParams(output_dir=tmp_path, bit_depth=16)
         with patch("czi2tif.read.CziFile", return_value=fake):
-            process_file(str(tmp_path / "A.CZI"), params)
+            process_file(path=str(tmp_path / "A.CZI"), export_params=params)
         assert (tmp_path / "A_0.tif").exists()
 
     def test_dispatch_lif(self, tmp_path):

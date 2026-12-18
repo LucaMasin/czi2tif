@@ -7,15 +7,15 @@
 | Option | Description |
 | --- | --- |
 | `INPUT` | CZI, LIF, or ND2 file or directory |
-| `-o, --output PATH` | Output directory. Defaults to a `tif` directory beside a file input or inside a directory input |
-| `-r, --recursive` | Convert files in subdirectories. The input must be a directory |
-| `-m, --match TEXT` | Convert only files whose name contains this case-sensitive substring |
-| `-v, --verbose` | Enable debug logging and tracebacks for failed files |
-| `-q, --quiet` | Suppress console logging |
-| `--log-file PATH` | Write logs to this file in addition to or instead of the console |
-| `-bd, --bit-depth [8\|16\|32]` | Output bit depth. Defaults to 16 for grayscale and source depth for RGB |
-| `--overwrite` | Replace existing TIFF outputs. The default refuses to overwrite. Cannot be used with `--skip-existing` |
-| `--skip-existing` | Skip outputs that already exist. Cannot be used with `--overwrite` |
+| `-o, --output PATH` | Output directory (default: ./tif next to the input). |
+| `-r, --recursive` | Convert files in subdirectories too (input must be a directory). |
+| `-m, --match TEXT` | Only convert files whose name contains this substring (case-sensitive). |
+| `-v, --verbose` | Enable debug logging. |
+| `-q, --quiet` | Suppress console logging (an explicit --log-file still receives logs). |
+| `--log-file PATH` | Write logs to this file in addition to/instead of the console. |
+| `-bd, --bit-depth [8\|16\|32]` | Bit depth for output TIF files. Defaults to 16 for grayscale and source depth for RGB. |
+| `--overwrite` | Allow replacing existing TIFF outputs (default: refuse). |
+| `--skip-existing` | Skip outputs that already exist instead of failing (not with --overwrite). |
 | `--help` | Show this message and exit |
 
 When `--bit-depth` is omitted, grayscale output uses 16 bits. RGB output keeps the source depth when it is uint8, uint16, or float32. An explicit bit depth applies to both grayscale and RGB data.

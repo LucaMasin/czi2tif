@@ -4,6 +4,7 @@ import os
 import xml.etree.ElementTree as ET
 from collections import namedtuple
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
@@ -13,7 +14,7 @@ from tifffile import TiffFile, imread
 
 from czi2tif.czi2tif import main
 from czi2tif.export import Calibration, ExportParams
-from czi2tif.nd2_reader import nd2_calibration, process_nd2
+from czi2tif.nd2_reader import nd2_calibration, nd2_frame_interval_s, process_nd2
 from czi2tif.read import SUPPORTED_SUFFIXES, process_file
 
 VoxelSize = namedtuple("VoxelSize", "x y z")
@@ -26,7 +27,7 @@ class FakeND2File:
     a singleton P axis, matching ND2File.asarray(position=...).
     """
 
-    def __init__(self, sizes, data, voxel=None, is_rgb=False):
+    def __init__(self, sizes, data, voxel=None, is_rgb=False, experiment=None):
         self._sizes = dict(sizes)
         self._data = np.asarray(data)
         expected_shape = tuple(self._sizes.values())
@@ -34,6 +35,7 @@ class FakeND2File:
             raise ValueError(f"Fake data shape {self._data.shape} != sizes {expected_shape}.")
         self._voxel = voxel if voxel is not None else VoxelSize(0.5, 0.5, 2.0)
         self._is_rgb = is_rgb
+        self._experiment = list(experiment) if experiment is not None else []
         self.position_calls = []
         self.closed = False
 
@@ -44,6 +46,10 @@ class FakeND2File:
     @property
     def is_rgb(self):
         return self._is_rgb
+
+    @property
+    def experiment(self):
+        return self._experiment
 
     def voxel_size(self):
         return self._voxel
@@ -110,6 +116,71 @@ class TestNd2Calibration:
 # ---------------------------------------------------------------------------
 # Grayscale ND2
 # ---------------------------------------------------------------------------
+
+
+class TestNd2FrameInterval:
+    def _time_loop(self, period_ms=0.0, average_ms=0.0):
+        return SimpleNamespace(
+            type="TimeLoop",
+            parameters=SimpleNamespace(
+                periodMs=period_ms,
+                periodDiff=SimpleNamespace(avg=average_ms),
+            ),
+        )
+
+    def test_period_diff_average_preferred(self):
+        fake = SimpleNamespace(experiment=[self._time_loop(2000.0, 250.0)])
+        assert nd2_frame_interval_s(fake) == pytest.approx(0.25)
+
+    def test_period_ms_fallback(self):
+        fake = SimpleNamespace(experiment=[self._time_loop(period_ms=2000.0)])
+        assert nd2_frame_interval_s(fake) == pytest.approx(2.0)
+
+    def test_netime_loop_first_period(self):
+        period = SimpleNamespace(
+            periodMs=500.0,
+            periodDiff=SimpleNamespace(avg=0.0),
+        )
+        loop = SimpleNamespace(
+            type="NETimeLoop",
+            parameters=SimpleNamespace(periods=[period]),
+        )
+        fake = SimpleNamespace(experiment=[loop])
+        assert nd2_frame_interval_s(fake) == pytest.approx(0.5)
+
+    def test_missing_experiment_is_unknown(self):
+        assert nd2_frame_interval_s(SimpleNamespace()) is None
+        assert nd2_frame_interval_s(SimpleNamespace(experiment=[])) is None
+
+    @pytest.mark.parametrize("bad", [0.0, -5.0, float("nan"), float("inf"), "oops"])
+    def test_invalid_interval_is_unknown(self, bad):
+        loop = self._time_loop()
+        loop.parameters.periodMs = bad
+        assert nd2_frame_interval_s(SimpleNamespace(experiment=[loop])) is None
+
+    def test_process_nd2_writes_finterval_from_time_loop(self, tmp_path):
+        sizes = {"T": 2, "Y": 4, "X": 6}
+        data = np.arange(2 * 4 * 6, dtype=np.uint16).reshape(2, 4, 6)
+        fake = FakeND2File(sizes, data, experiment=[self._time_loop(500.0)])
+        _run_nd2(fake, tmp_path)
+        with TiffFile(tmp_path / "sample_0.tif") as tf:
+            assert tf.imagej_metadata["finterval"] == pytest.approx(0.5)
+
+    def test_process_nd2_omits_finterval_without_time_loop(self, tmp_path):
+        sizes = {"T": 2, "Y": 4, "X": 6}
+        data = np.zeros((2, 4, 6), dtype=np.uint16)
+        fake = FakeND2File(sizes, data)
+        _run_nd2(fake, tmp_path)
+        with TiffFile(tmp_path / "sample_0.tif") as tf:
+            assert "finterval" not in tf.imagej_metadata
+
+    def test_single_frame_ignores_time_loop(self, tmp_path):
+        sizes = {"Y": 4, "X": 6}
+        data = np.zeros((4, 6), dtype=np.uint16)
+        fake = FakeND2File(sizes, data, experiment=[self._time_loop(500.0)])
+        _run_nd2(fake, tmp_path, bit_depth=16)
+        with TiffFile(tmp_path / "sample_0.tif") as tf:
+            assert "finterval" not in tf.imagej_metadata
 
 
 class TestNd2Grayscale:

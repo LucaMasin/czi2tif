@@ -38,7 +38,7 @@ Check that the tool is installed and reinstall if needed:
 
 ```bash
 uv tool list
-uv tool install --force czi2tif
+uv tool install --force git+https://github.com/LucaMasin/czi2tif
 ```
 
 ## Out of memory errors
@@ -51,7 +51,7 @@ Each scene or image is processed in memory. Convert large files one at a time an
 
 ## No files found
 
-Directory input converts only `.czi` and `.lif` files. Check that the input contains supported files, remove `--match` if it is too narrow, and pass `-r` to include subdirectories.
+Directory input converts only `.czi`, `.lif`, and `.nd2` files. Check that the input contains supported files, remove `--match` if it is too narrow, and pass `-r` to include subdirectories.
 
 ## Failed conversions
 

@@ -389,6 +389,8 @@ def _extract_yx_plane(array: np.ndarray, returned_dims: Sequence) -> np.ndarray:
     plane = array[tuple(index)]
     if plane.ndim != 2:
         raise ValueError(f"Expected a 2D image plane, got shape {plane.shape}.")
+    if labels.index("X") < labels.index("Y"):
+        plane = plane.T
     return np.ascontiguousarray(plane)
 
 
@@ -407,6 +409,148 @@ def _read_czi_plane(czi: CziFile, dims: str, scene_id: int, t: int, z: int, c: i
     return _extract_yx_plane(array, returned_dims)
 
 
+def _returned_dim_pairs(array: np.ndarray, returned_dims: Sequence) -> List[Tuple[str, int]] | None:
+    """Return validated ``(label, size)`` pairs, or ``None`` if malformed."""
+    if len(returned_dims) != array.ndim:
+        return None
+    pairs: List[Tuple[str, int]] = []
+    for axis, item in enumerate(returned_dims):
+        if isinstance(item, (tuple, list)):
+            if len(item) < 2:
+                return None
+            label = str(item[0]).upper()
+            try:
+                declared = int(item[1])
+            except (TypeError, ValueError):
+                return None
+            if declared != array.shape[axis]:
+                return None
+        else:
+            label = str(item).upper()
+        pairs.append((label, array.shape[axis]))
+    return pairs
+
+
+def _read_czi_scene_batch(
+    czi: CziFile,
+    dims: str,
+    scene_id: int,
+    counts: Tuple[int, int, int],
+) -> np.ndarray | None:
+    """Read the whole T/Z/C range in one call, or return None to fall back.
+
+    The returned array is reordered to (T, Z, C, Y, X) using the dimension
+    labels from aicspylibczi. Any unexpected dimensions, sizes, or read error
+    return ``None`` so the caller can use the per-plane path.
+    """
+    kwargs: Dict[str, int] = {}
+    if "S" in dims:
+        kwargs["S"] = scene_id
+    try:
+        array, returned_dims = czi.read_image(**kwargs)
+    except Exception as exc:  # noqa: BLE001 - fall back to the per-plane path
+        logger.debug("Batched CZI read failed (%s); using per-plane reads.", exc)
+        return None
+    array = np.asarray(array)
+    pairs = _returned_dim_pairs(array, returned_dims)
+    if pairs is None:
+        logger.debug(
+            "Unexpected batched CZI read dimensions %r for shape %s; using per-plane reads.",
+            returned_dims,
+            array.shape,
+        )
+        return None
+
+    labels = [label for label, _size in pairs]
+    if len(set(labels)) != len(labels):
+        logger.debug("Duplicate labels in batched CZI read: %r; using per-plane reads.", labels)
+        return None
+    if "Y" not in labels or "X" not in labels:
+        logger.debug("Batched CZI read lacks Y/X labels: %r; using per-plane reads.", labels)
+        return None
+
+    expected = {"T": counts[0], "Z": counts[1], "C": counts[2]}
+    sizes = dict(pairs)
+    for label, size in pairs:
+        if label in expected:
+            if size != expected[label]:
+                logger.debug(
+                    "Batched CZI read dimension %s size %d != expected %d; using per-plane reads.",
+                    label,
+                    size,
+                    expected[label],
+                )
+                return None
+        elif label in ("Y", "X"):
+            continue
+        elif size != 1:
+            logger.debug(
+                "Unexpected non-singleton batched CZI dimension %s=%d; using per-plane reads.",
+                label,
+                size,
+            )
+            return None
+    for label, count in expected.items():
+        if label not in sizes and count != 1:
+            logger.debug(
+                "Batched CZI read omitted %s but expected %d planes; using per-plane reads.",
+                label,
+                count,
+            )
+            return None
+
+    canonical = ("T", "Z", "C", "Y", "X")
+    present_axes = {label: axis for axis, (label, _size) in enumerate(pairs)}
+    kept_labels = [label for label in labels if label in canonical]
+    index: List[int | slice] = [slice(None) if label in canonical else 0 for label in labels]
+    planes = array[tuple(index)]
+    order = [kept_labels.index(label) for label in canonical if label in present_axes]
+    if order != list(range(len(kept_labels))):
+        planes = np.transpose(planes, order)
+    for target_axis, label in enumerate(canonical):
+        if label not in present_axes:
+            planes = np.expand_dims(planes, axis=target_axis)
+    if planes.ndim != 5 or planes.shape[:3] != counts:
+        logger.debug(
+            "Reordered batched CZI read has shape %s, expected prefix %s; using per-plane reads.",
+            planes.shape,
+            counts,
+        )
+        return None
+    dtype = _common_plane_dtype([planes.dtype])
+    return np.ascontiguousarray(planes, dtype=dtype)
+
+
+def _read_czi_scene_planes(
+    czi: CziFile,
+    dims: str,
+    scene_id: int,
+    counts: Tuple[int, int, int],
+    starts: Tuple[int, int, int],
+) -> np.ndarray:
+    """Assemble one scene with one read_image call per plane."""
+    n_t, n_z, n_c = counts
+    t_start, z_start, c_start = starts
+    first_shape: Tuple[int, ...] | None = None
+    planes: _PlaneAssembler | None = None
+    for ti, t in enumerate(range(t_start, t_start + n_t)):
+        for zi, z in enumerate(range(z_start, z_start + n_z)):
+            for ci, c in enumerate(range(c_start, c_start + n_c)):
+                plane = _read_czi_plane(czi, dims, scene_id, t, z, c)
+                if first_shape is None:
+                    first_shape = plane.shape
+                    planes = _PlaneAssembler(counts, first_shape)
+                elif plane.shape != first_shape:
+                    raise ValueError(
+                        f"Inconsistent plane shape {plane.shape} at "
+                        f"T={t}/Z={z}/C={c}; expected {first_shape}."
+                    )
+                assert planes is not None
+                planes.add((ti, zi, ci), plane)
+    assert planes is not None
+    return planes.result()
+
+
 def read_czi_scene(czi: CziFile, scene_id: int) -> np.ndarray:
     """Assemble one non-mosaic scene as a (T, Z, C, Y, X) array.
 
@@ -421,25 +565,12 @@ def read_czi_scene(czi: CziFile, scene_id: int) -> np.ndarray:
     t_start, n_t = _required_interval(entry, "T") if "T" in dims else (0, 1)
     z_start, n_z = _required_interval(entry, "Z") if "Z" in dims else (0, 1)
     c_start, n_c = _required_interval(entry, "C") if "C" in dims else (0, 1)
+    counts = (n_t, n_z, n_c)
+    starts = (t_start, z_start, c_start)
 
-    first_shape: Tuple[int, ...] | None = None
-    planes: _PlaneAssembler | None = None
-    for ti, t in enumerate(range(t_start, t_start + n_t)):
-        for zi, z in enumerate(range(z_start, z_start + n_z)):
-            for ci, c in enumerate(range(c_start, c_start + n_c)):
-                plane = _read_czi_plane(czi, dims, scene_id, t, z, c)
-                if first_shape is None:
-                    first_shape = plane.shape
-                    planes = _PlaneAssembler((n_t, n_z, n_c), first_shape)
-                elif plane.shape != first_shape:
-                    raise ValueError(
-                        f"Inconsistent plane shape {plane.shape} at "
-                        f"T={t}/Z={z}/C={c}; expected {first_shape}."
-                    )
-                assert planes is not None
-                planes.add((ti, zi, ci), plane)
-    assert planes is not None
-    out = planes.result()
+    out = _read_czi_scene_batch(czi, dims, scene_id, counts)
+    if out is None:
+        out = _read_czi_scene_planes(czi, dims, scene_id, counts, starts)
     logger.debug("Assembled scene %d with shape %s.", scene_id, out.shape)
     return out
 
@@ -700,9 +831,9 @@ def process_lif(lif_path: Pathlike, export_params: ExportParams) -> None:
         write_tiff(destination, out, "TZCYX", calibration, export_params)
 
 
-def process_file(czi_file: Pathlike, export_params: ExportParams) -> None:
+def process_file(path: Pathlike, export_params: ExportParams) -> None:
     """Dispatch a single CZI/LIF/ND2 file to its reader (suffix decides)."""
-    path = Path(czi_file) if not isinstance(czi_file, Path) else czi_file
+    path = Path(path)
     logger.info("Processing file: %s", path.name)
     suffix = path.suffix.lower()
     if suffix == ".czi":

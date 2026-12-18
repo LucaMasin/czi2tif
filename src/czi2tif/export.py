@@ -104,11 +104,14 @@ class Calibration:
         pixel_size_y_um: Physical size of one pixel along Y in micrometers.
         z_step_um: Physical distance between consecutive Z planes in
             micrometers. ``None`` for single-plane images or unknown spacing.
+        frame_interval_s: Time between consecutive T frames in seconds.
+            ``None`` for single-frame images or unknown intervals.
     """
 
     pixel_size_x_um: Optional[float] = None
     pixel_size_y_um: Optional[float] = None
     z_step_um: Optional[float] = None
+    frame_interval_s: Optional[float] = None
 
     def validated(self) -> "Calibration":
         """Return a copy with invalid entries replaced by ``None``."""
@@ -116,6 +119,7 @@ class Calibration:
             pixel_size_x_um=_valid_size(self.pixel_size_x_um, "pixel_size_x_um"),
             pixel_size_y_um=_valid_size(self.pixel_size_y_um, "pixel_size_y_um"),
             z_step_um=_valid_size(self.z_step_um, "z_step_um"),
+            frame_interval_s=_valid_size(self.frame_interval_s, "frame_interval_s"),
         )
 
 
@@ -372,6 +376,15 @@ def _tiff_metadata(
             logger.warning(
                 "Unknown Z spacing for a %d-plane stack: omitting ImageJ spacing.",
                 array.shape[z_index],
+            )
+    t_index = axes.find("T")
+    if t_index != -1 and array.shape[t_index] > 1:
+        if calibration.frame_interval_s is not None:
+            metadata["finterval"] = calibration.frame_interval_s
+        else:
+            logger.debug(
+                "Unknown frame interval for a %d-frame series: omitting ImageJ finterval.",
+                array.shape[t_index],
             )
     return metadata, resolution, resolution_unit
 

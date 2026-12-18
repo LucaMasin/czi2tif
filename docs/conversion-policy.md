@@ -14,7 +14,7 @@ Each CZI scene, each LIF image, and each ND2 position becomes one ImageJ-compati
 
 8-bit RGB output uses ImageJ hyperstack metadata. Wider RGB output uses standard RGB TIFF tags because the ImageJ writer supports RGB only at 8 bits.
 
-X and Y calibration is stored in TIFF resolution tags as pixels per micrometer with the micrometer resolution unit. Multi-plane Z-stacks store the Z step as ImageJ spacing in micrometers when the step is known.
+X and Y calibration is stored in TIFF resolution tags as pixels per micrometer with the micrometer resolution unit. Multi-plane Z-stacks store the Z step as ImageJ spacing in micrometers when the step is known. ND2 time series store a known time loop interval as ImageJ `finterval` in seconds.
 
 ## Bit depth
 

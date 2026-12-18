@@ -11,6 +11,7 @@ BGR component order, so the first three samples are reversed to RGB when
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from pathlib import Path
 from typing import List, Mapping, Sequence, Tuple
 
@@ -149,6 +150,57 @@ def nd2_calibration(voxel_size: object, *, include_z: bool = True) -> Calibratio
     )
 
 
+def _field(value: object, name: str) -> object:
+    if isinstance(value, Mapping):
+        return value.get(name)
+    return getattr(value, name, None)
+
+
+def _time_loop_period_ms(params: object) -> object | None:
+    period_diff = _field(params, "periodDiff")
+    average = _field(period_diff, "avg") if period_diff is not None else None
+    if average:
+        return average
+    return _field(params, "periodMs")
+
+
+def nd2_frame_interval_s(nd2_file: object) -> float | None:
+    """Return the ND2 time loop interval in seconds, or None when absent."""
+    experiment = getattr(nd2_file, "experiment", None)
+    if experiment is None:
+        return None
+    try:
+        loops = list(experiment)
+    except TypeError:
+        logger.warning("Ignoring malformed ND2 experiment metadata %r.", experiment)
+        return None
+    for loop in loops:
+        loop_type = getattr(loop, "type", None)
+        params = getattr(loop, "parameters", None)
+        raw: object | None = None
+        if loop_type == "TimeLoop":
+            raw = _time_loop_period_ms(params)
+        elif loop_type == "NETimeLoop":
+            periods = _field(params, "periods")
+            if periods:
+                raw = _time_loop_period_ms(periods[0])
+        else:
+            continue
+        if raw is None:
+            continue
+        try:
+            milliseconds = float(raw)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            logger.warning("Ignoring malformed ND2 time interval %r.", raw)
+            return None
+        seconds = milliseconds / 1000.0
+        if not np.isfinite(seconds) or seconds <= 0:
+            logger.warning("Ignoring non-positive or non-finite ND2 time interval %r.", raw)
+            return None
+        return seconds
+    return None
+
+
 def _nd2_position_array(
     nd2_file: object,
     entries: Sequence[Tuple[str, int]],
@@ -222,7 +274,12 @@ def process_nd2(nd2_path: Pathlike, export_params: ExportParams) -> None:
         entries, rgb, swap_bgr, samples_size = _nd2_layout(nd2_file)
         n_positions = dict(entries).get("P", 1)
         include_z = any(name == "Z" and size > 1 for name, size in entries)
+        include_t = any(name == "T" and size > 1 for name, size in entries)
         calibration = nd2_calibration(nd2_file.voxel_size(), include_z=include_z)
+        if include_t:
+            frame_interval_s = nd2_frame_interval_s(nd2_file)
+            if frame_interval_s is not None:
+                calibration = replace(calibration, frame_interval_s=frame_interval_s)
         planned = [
             (
                 position,

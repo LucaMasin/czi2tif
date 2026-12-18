@@ -348,6 +348,42 @@ class TestWriteTiff:
         assert axes == "YX"
         assert "spacing" not in ij
 
+    def test_time_series_frame_interval_written(self, tmp_path):
+        params = ExportParams(output_dir=tmp_path, bit_depth=16)
+        out = write_tiff(
+            tmp_path / "timed.tif",
+            np.zeros((3, 1, 1, 2, 4), dtype=np.uint16),
+            "TZCYX",
+            Calibration(frame_interval_s=0.25),
+            params,
+        )
+        _, _, ij, _ = _read_back(out)
+        assert ij["finterval"] == pytest.approx(0.25)
+
+    def test_time_series_without_interval_omits_finterval(self, tmp_path):
+        params = ExportParams(output_dir=tmp_path, bit_depth=16)
+        out = write_tiff(
+            tmp_path / "untimed.tif",
+            np.zeros((3, 1, 1, 2, 4), dtype=np.uint16),
+            "TZCYX",
+            Calibration(),
+            params,
+        )
+        _, _, ij, _ = _read_back(out)
+        assert "finterval" not in ij
+
+    def test_single_frame_has_no_frame_interval(self, tmp_path):
+        params = ExportParams(output_dir=tmp_path, bit_depth=16)
+        out = write_tiff(
+            tmp_path / "oneframe.tif",
+            np.zeros((1, 1, 1, 2, 4), dtype=np.uint16),
+            "TZCYX",
+            Calibration(frame_interval_s=0.25),
+            params,
+        )
+        _, _, ij, _ = _read_back(out)
+        assert "finterval" not in ij
+
     def test_unknown_calibration_omitted_not_fabricated(self, tmp_path):
         params = ExportParams(output_dir=tmp_path, bit_depth=16)
         out = write_tiff(
@@ -584,6 +620,10 @@ class TestCalibrationValidation:
     def test_nonpositive_calibration_validated_to_unknown(self):
         cal = Calibration(pixel_size_x_um=-1.0, pixel_size_y_um=float("inf"), z_step_um=0.0)
         assert cal.validated() == Calibration()
+
+    @pytest.mark.parametrize("bad", [0.0, -0.5, float("inf"), float("nan"), "oops"])
+    def test_invalid_frame_interval_validated_to_unknown(self, bad):
+        assert Calibration(frame_interval_s=bad).validated().frame_interval_s is None
 
 
 class TestConvertDtypeEdgeCases:
