@@ -13,7 +13,7 @@
 | `-v, --verbose` | Enable debug logging. |
 | `-q, --quiet` | Suppress console logging (an explicit --log-file still receives logs). |
 | `--log-file PATH` | Write logs to this file in addition to/instead of the console. |
-| `-bd, --bit-depth [8\|16\|32]` | Bit depth for output TIF files. Defaults to 16 for grayscale and source depth for RGB. |
+| `-b, --bit-depth [8\|16\|32]` | Bit depth for output TIF files. Defaults to 16 for grayscale and source depth for RGB. |
 | `--overwrite` | Allow replacing existing TIFF outputs (default: refuse). |
 | `--skip-existing` | Skip outputs that already exist instead of failing (not with --overwrite). |
 | `--help` | Show this message and exit |
@@ -55,7 +55,7 @@ czi2tif /path/to/data -m experiment_01
 Write 32-bit float output:
 
 ```bash
-czi2tif image.czi -bd 32
+czi2tif image.czi -b 32
 ```
 
 Replace existing output:

@@ -40,7 +40,7 @@ czi2tif image.czi
 czi2tif image.lif -o converted
 czi2tif image.nd2 -o converted
 czi2tif /path/to/data -r
-czi2tif /path/to/data --match sample -bd 32
+czi2tif /path/to/data --match sample -b 32
 czi2tif /path/to/data -r -q --log-file conversion.log
 ```
 
@@ -55,7 +55,7 @@ czi2tif /path/to/data -r -q --log-file conversion.log
 | `-v, --verbose` | Enable debug logging. |
 | `-q, --quiet` | Suppress console logging (an explicit --log-file still receives logs). |
 | `--log-file PATH` | Write logs to this file in addition to/instead of the console. |
-| `-bd, --bit-depth [8\|16\|32]` | Bit depth for output TIF files. Defaults to 16 for grayscale and source depth for RGB. |
+| `-b, --bit-depth [8\|16\|32]` | Bit depth for output TIF files. Defaults to 16 for grayscale and source depth for RGB. |
 | `--overwrite` | Allow replacing existing TIFF outputs (default: refuse). |
 | `--skip-existing` | Skip outputs that already exist instead of failing (not with --overwrite). |
 | `--help` | Show this message and exit |

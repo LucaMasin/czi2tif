@@ -253,6 +253,14 @@ class TestCli:
         assert params.bit_depth == 32
         assert params.overwrite is True
 
+    @pytest.mark.parametrize("flag", ["-b", "-bd"])
+    def test_short_bit_depth_flags(self, tmp_path, flag):
+        target = _touch(tmp_path / "test.czi")
+        with patch("czi2tif.czi2tif.process_file") as mock_process:
+            result = CliRunner().invoke(main, [str(target), flag, "8"])
+        assert result.exit_code == 0, result.output
+        assert mock_process.call_args[0][1].bit_depth == 8
+
     def test_default_bit_depth_forwarded_as_none(self, tmp_path):
         target = _touch(tmp_path / "test.czi")
         with patch("czi2tif.czi2tif.process_file") as mock_process:

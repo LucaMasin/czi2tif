@@ -87,6 +87,7 @@ def find_output_collisions(jobs: List[Tuple[Path, Path]]) -> List[List[Path]]:
 )
 @click.option(
     "--bit-depth",
+    "-b",
     "-bd",
     type=click.Choice(["8", "16", "32"]),
     default=None,
