@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import os
+import shutil
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -42,6 +43,7 @@ _WINDOWS_RESERVED_NAMES = frozenset(
     | {f"COM{i}" for i in range(1, 10)}
     | {f"LPT{i}" for i in range(1, 10)}
 )
+_UNSAFE_FILENAME_CHARS = frozenset('<>:"/\\|?*')
 _MAX_NAME_LENGTH = 120
 
 
@@ -225,7 +227,7 @@ def convert_dtype(array: np.ndarray, bit_depth: int) -> np.ndarray:
 
 def sanitize_filename_component(name: str) -> str:
     """Treat a metadata label as a filename component, never as a path."""
-    cleaned = "".join("_" if ch in ("/", "\\", "\x00") else ch for ch in name)
+    cleaned = "".join("_" if ch in _UNSAFE_FILENAME_CHARS or ord(ch) < 0x20 else ch for ch in name)
     cleaned = cleaned.strip().strip(".").rstrip(" .")
     if not cleaned or cleaned in (".", ".."):
         return "image"
@@ -288,6 +290,35 @@ def _tiff_metadata(
     return metadata, resolution, resolution_unit
 
 
+def _temp_file_prefix(destination: Path) -> str:
+    """Build a safe ``mkstemp`` prefix from the destination filename."""
+    return sanitize_filename_component(destination.name) + "."
+
+
+def _current_umask() -> int:
+    """Return the process umask (POSIX and Windows)."""
+    current = os.umask(0)
+    os.umask(current)
+    return current
+
+
+def _publish_exclusive_copy(source: Path, destination: Path) -> None:
+    """Copy ``source`` to a new ``destination`` without ever replacing an existing file."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_BINARY"):
+        flags |= os.O_BINARY
+    fd = os.open(destination, flags, 0o666)
+    try:
+        with os.fdopen(fd, "wb") as dst, source.open("rb") as src:
+            shutil.copyfileobj(src, dst)
+    except BaseException:
+        try:
+            os.unlink(destination)
+        except OSError:
+            pass
+        raise
+
+
 def write_tiff(
     output_path: Path,
     array: np.ndarray,
@@ -346,14 +377,17 @@ def write_tiff(
 
     # Atomic publish: write to a temporary sibling file, then publish. The
     # no-overwrite path uses a hard link so publication itself cannot replace
-    # an existing file; the overwrite path uses os.replace.
+    # an existing file; the overwrite path uses os.replace. Filesystems
+    # without hard links fall back to an exclusive-create copy.
     fd, tmp_name = tempfile.mkstemp(
-        dir=str(root_resolved), prefix=destination.name + ".", suffix=".tmp"
+        dir=str(root_resolved), prefix=_temp_file_prefix(destination), suffix=".tmp"
     )
     os.close(fd)
     tmp_path = Path(tmp_name)
     try:
         imwrite(tmp_path, converted, **write_kwargs)
+        # mkstemp creates mode 0600; published output should honour the umask.
+        os.chmod(tmp_path, 0o666 & ~_current_umask())
         if params.overwrite:
             os.replace(tmp_path, destination)
         else:
@@ -363,7 +397,20 @@ def write_tiff(
                 raise FileExistsError(
                     f"Refusing to overwrite existing output {destination}: pass "
                     "overwrite=True to allow replacement."
+                ) from None
+            except OSError as exc:
+                logger.debug(
+                    "Hard-link publish failed for %s (%s); falling back to exclusive copy.",
+                    destination,
+                    exc,
                 )
+                try:
+                    _publish_exclusive_copy(tmp_path, destination)
+                except FileExistsError:
+                    raise FileExistsError(
+                        f"Refusing to overwrite existing output {destination}: pass "
+                        "overwrite=True to allow replacement."
+                    ) from None
             os.unlink(tmp_path)
     except BaseException:
         try:

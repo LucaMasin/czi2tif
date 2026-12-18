@@ -1,5 +1,9 @@
 """Tests for the single TIFF export boundary (czi2tif.export)."""
 
+import os
+import stat
+from pathlib import Path
+
 import numpy as np
 import pytest
 from tifffile import TiffFile
@@ -7,6 +11,7 @@ from tifffile import TiffFile
 from czi2tif.export import (
     Calibration,
     ExportParams,
+    _temp_file_prefix,
     convert_dtype,
     normalize_axes,
     resolve_within_root,
@@ -334,6 +339,73 @@ class TestWriteTiff:
         assert not dest.exists()
         assert [p for p in tmp_path.iterdir() if p.suffix == ".tmp"] == []
 
+    def test_hard_link_failure_falls_back_to_exclusive_copy(self, tmp_path, monkeypatch):
+        params = ExportParams(output_dir=tmp_path, bit_depth=16)
+        dest = tmp_path / "fallback.tif"
+        arr = np.arange(12, dtype=np.uint16).reshape(3, 4)
+
+        def _no_hard_links(*args, **kwargs):
+            raise OSError(1, "simulated filesystem without hard links")
+
+        monkeypatch.setattr(os, "link", _no_hard_links)
+        out = write_tiff(dest, arr, "YX", Calibration(), params)
+        assert out == dest.resolve()
+        data, _, _, _ = _read_back(out)
+        assert np.array_equal(data, arr)
+        assert [p for p in tmp_path.iterdir() if p.suffix == ".tmp"] == []
+
+    def test_hard_link_fallback_never_overwrites_existing_file(self, tmp_path, monkeypatch):
+        params = ExportParams(output_dir=tmp_path, bit_depth=16)
+        dest = tmp_path / "fallback-race.tif"
+
+        def _link_creates_race(*args, **kwargs):
+            Path(args[1]).write_bytes(b"existing")
+            raise OSError(1, "simulated filesystem without hard links")
+
+        monkeypatch.setattr(os, "link", _link_creates_race)
+        with pytest.raises(FileExistsError, match="Refusing to overwrite"):
+            write_tiff(dest, np.zeros((3, 4), dtype=np.uint16), "YX", Calibration(), params)
+        assert dest.read_bytes() == b"existing"
+        assert [p for p in tmp_path.iterdir() if p.suffix == ".tmp"] == []
+
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX umask and permission bits")
+    def test_published_file_honours_umask(self, tmp_path):
+        params = ExportParams(output_dir=tmp_path, bit_depth=16)
+        previous = os.umask(0o022)
+        try:
+            out = write_tiff(
+                tmp_path / "umask.tif",
+                np.zeros((3, 4), dtype=np.uint16),
+                "YX",
+                Calibration(),
+                params,
+            )
+        finally:
+            os.umask(previous)
+        assert stat.S_IMODE(out.stat().st_mode) == 0o644
+
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX umask and permission bits")
+    def test_overwritten_file_honours_umask(self, tmp_path):
+        write_tiff(
+            tmp_path / "umask.tif",
+            np.zeros((3, 4), dtype=np.uint16),
+            "YX",
+            Calibration(),
+            ExportParams(output_dir=tmp_path, bit_depth=16),
+        )
+        previous = os.umask(0o077)
+        try:
+            out = write_tiff(
+                tmp_path / "umask.tif",
+                np.ones((3, 4), dtype=np.uint16),
+                "YX",
+                Calibration(),
+                ExportParams(output_dir=tmp_path, bit_depth=16, overwrite=True),
+            )
+        finally:
+            os.umask(previous)
+        assert stat.S_IMODE(out.stat().st_mode) == 0o600
+
     def test_no_temporary_files_left_behind(self, tmp_path):
         params = ExportParams(output_dir=tmp_path, bit_depth=16)
         write_tiff(
@@ -424,6 +496,25 @@ class TestNaming:
         assert sanitize_filename_component("...") == "image"
         assert sanitize_filename_component("CON...") == "_CON"
         assert sanitize_filename_component("  spaced  ") == "spaced"
+
+    @pytest.mark.parametrize("char", list('<>:"/\\|?*'))
+    def test_windows_reserved_characters_replaced(self, char):
+        cleaned = sanitize_filename_component(f"a{char}b")
+        assert cleaned == "a_b"
+
+    @pytest.mark.parametrize("code", range(0x20))
+    def test_control_characters_replaced(self, code):
+        char = chr(code)
+        cleaned = sanitize_filename_component(f"a{char}b")
+        assert char not in cleaned
+        assert cleaned == "a_b"
+
+    @pytest.mark.parametrize("char", list('<>:"/\\|?*') + [chr(c) for c in range(0x20)])
+    def test_temp_file_prefix_is_safe(self, char):
+        prefix = _temp_file_prefix(Path(f"a{char}b.tif"))
+        assert prefix.endswith(".")
+        assert char not in prefix
+        assert all(ord(c) >= 0x20 and c not in '<>:"/\\|?*' for c in prefix)
 
     def test_resolve_within_root(self, tmp_path):
         out = resolve_within_root(tmp_path, "sub", "a.tif")
